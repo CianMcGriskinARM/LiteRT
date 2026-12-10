@@ -44,6 +44,7 @@
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/python/litert_wrapper/common/litert_wrapper_utils.h"
+#include "litert/python/litert_wrapper/compiled_model_wrapper/apple_coreai_compilation_options.h"
 
 namespace litert::compiled_model_wrapper {
 
@@ -372,6 +373,18 @@ bool PopulateCompilationOptions(litert::Options& options,
          compilation_options.intel_openvino_configs_map) {
       intel_openvino_options.SetConfigsMapOption(key.c_str(), value.c_str());
     }
+  }
+
+  if (auto status = PopulateAppleCoreAiOptions(
+          options,
+          {.compute_unit = compilation_options.apple_coreai_compute_unit,
+           .model_cache_directory =
+               compilation_options.apple_coreai_model_cache_directory,
+           .keep_model_cache =
+               compilation_options.apple_coreai_keep_model_cache});
+      !status) {
+    if (out_error) *out_error = status.Error().Message();
+    return false;
   }
 
   return true;
@@ -1071,8 +1084,11 @@ PyObject* CompiledModelWrapper::RunByName(const char* signature_key,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo);
   }
 
-  if (auto run_or = compiled_model_->Run(signature_key, in_map, out_map);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(signature_key, in_map, out_map);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;
@@ -1122,9 +1138,12 @@ PyObject* CompiledModelWrapper::RunByIndex(int signature_index,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo));
   }
 
-  if (auto run_or = compiled_model_->Run(static_cast<size_t>(signature_index),
-                                         inputs, outputs);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(static_cast<size_t>(signature_index),
+                                     inputs, outputs);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;

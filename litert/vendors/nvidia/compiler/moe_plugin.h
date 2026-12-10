@@ -53,12 +53,25 @@ struct MoeExpertSource {
   // offset + size) of the file. FP32 scales (scale_type 0) are converted to
   // FP16 on the way in; FP16 scales (1) are copied. router_scale_type and
   // dense_scale_type likewise; -1 without a router / dense feed-forward.
+  // The scales are one per block of 32 input columns; the experts' may also
+  // be one per wider block, a multiple of 32 (moe_scale_blocks.h), which the
+  // arena then holds for each of its blocks of 32.
   uint64_t offsets[14] = {};
   uint64_t sizes[14] = {};
   int32_t scale_type = 0;
   int32_t router_scale_type = -1;
   int32_t dense_scale_type = -1;
   int32_t dense_hidden = 0;
+  // Expert weight encoding in the model file (moe_ext_encoding.h):
+  // 0 INT4, 1 symmetric INT2, 2 centered INT2 (zero point -0.5), 3 INT8
+  // (per-row FP32 scales, plain form only). Part of the arena key.
+  int32_t weight_encoding = 0;
+  // Optional hidden Kronecker rotation passed as trailing FP32 plugin inputs
+  // (not of the arena, not in ArenaKey): hidden_rot_d > 0 enables stage 1
+  // (q2 [d, d]) as the first trailing input; hidden_rot_q1 != 0 adds stage 2
+  // (q1 [hidden_dim / d, hidden_dim / d]) as the second trailing input.
+  int32_t hidden_rot_d = 0;
+  int32_t hidden_rot_q1 = 0;
 };
 
 // `routed`: the plugin computes the routing itself from the residual stream
@@ -80,12 +93,26 @@ struct MoeExpertSource {
 // (LiteRtNvidiaLaunchMoeLayerBlockSlotRows), the router and the dense
 // feed-forward read once for all of them. The field is serialized only when
 // set.
+// Many rows (prefill) reach the experts each scaled once and gathered by the
+// experts' GEMM; LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS=0 in the environment
+// of the process that creates the plugin for an engine build has them scaled
+// and written once per routed expert ahead of the GEMM instead, with the same
+// output. The plugin serializes which, and the workspace it asks for is that
+// way's.
+// `logits_routed` (mutually exclusive with `routed`, `block`, and `slot_rows`):
+// the plugin routes directly from BF16 router logits
+// (LiteRtNvidiaLaunchMoeInt4BlockLogits). Its inputs are then x BF16, logits
+// BF16 [..., stride] (reading columns [logits_offset, logits_offset + experts)
+// per row), and per_expert_scale FP32 [experts]. The logits routing fields are
+// serialized only when `logits_routed` is set.
 nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t experts, int32_t top_k, int32_t model_dim, int32_t hidden_dim,
     int32_t gate, const MoeExpertSource& source, bool routed = false,
     float norm_eps = -1.0f, float router_multiplier = 1.0f, bool block = false,
     int32_t dense_gate = 0, float residual_multiplier = 1.0f,
-    bool slot_rows = false) noexcept;
+    bool slot_rows = false, bool logits_routed = false,
+    int32_t logits_offset = 0, bool logits_renormalize = true,
+    bool select_bf16_prob = false) noexcept;
 
 // The slot-rows form of `plugin`, a layer block of this file, sharing its
 // expert arena; null for any other plugin.

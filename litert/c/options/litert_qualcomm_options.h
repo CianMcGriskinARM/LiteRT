@@ -275,6 +275,16 @@ LiteRtStatus LrtQualcommOptionsGetHtpWeightSharingChannelTileSize(
 
 // DISPATCH OPTIONS ////////////////////////////////////////////////////////////
 
+// Sets the initial output directory for tensor dumps.
+// An empty string uses the default directory.
+LiteRtStatus LrtQualcommOptionsSetTensorDumpDir(LrtQualcommOptions options,
+                                             const char* tensor_dump_dir);
+
+// Returns a borrowed string, empty if unset, valid until this option changes
+// or the options object is destroyed.
+LiteRtStatus LrtQualcommOptionsGetTensorDumpDir(LrtQualcommOptions options,
+                                             const char** tensor_dump_dir);
+
 // htp_performance_mode
 
 // Configures the HTP device to optimize for performance or power efficiency.
@@ -405,6 +415,12 @@ LiteRtStatus LrtQualcommOptionsSetDlcDir(LrtQualcommOptions options,
 
 LiteRtStatus LrtQualcommOptionsGetDlcDir(LrtQualcommOptions options,
                                          const char** dlc_dir);
+
+LiteRtStatus LrtQualcommOptionsSetLpaiPrepareConfig(
+    LrtQualcommOptions options, const char* lpai_prepare_config);
+
+LiteRtStatus LrtQualcommOptionsGetLpaiPrepareConfig(
+    LrtQualcommOptions options, const char** lpai_prepare_config);
 
 LiteRtStatus LrtQualcommOptionsSetGraphTransform(LrtQualcommOptions options,
                                                  const char* graph_transform);

@@ -203,6 +203,8 @@ cc_test(
         ":litert_common",
         ":litert_environment",
         ":litert_environment_options",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/core:environment_options",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",
@@ -653,14 +655,18 @@ cc_test(
         ":litert_environment_options",
         ":litert_layout",
         ":litert_model",
+        ":litert_op_resolver",
         ":litert_options",
         ":litert_tensor_buffer",
+        ":litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/test:common",
         "//litert/test:matchers",
         "//litert/test:simple_model",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
@@ -682,13 +688,17 @@ cc_test(
     deps = [
         ":litert_common",
         ":litert_environment_options",
+        ":litert_op_resolver",
         ":litert_runtime_c_api_shared_lib",
+        ":litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/test:common",
         "//litert/test:matchers",
         "//litert/test:simple_model",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
@@ -826,6 +836,21 @@ filegroup(
     visibility = ["//litert/core/model:__pkg__"],
 )
 
+# copybara:uncomment_begin(google-only)
+# # Wrap the select() in a cc_library so LITERT_C_API_COMMON_DEPS stays a plain
+# # list (OSS rules_apple macos_dylib calls list(deps) at package load time).
+# cc_library(
+#     name = "litert_google_tensor_privileged_options_for_c_api",
+#     visibility = ["//visibility:private"],
+#     deps = select({
+#         "//litert:build_for_3p": [],
+#         "//conditions:default": [
+#             "//litert/c/options/google:litert_google_tensor_privileged_options",
+#         ],
+#     }),
+# )
+# copybara:uncomment_end
+
 # Collection of all C API targets.
 LITERT_C_API_COMMON_DEPS = [
     ":litert_any",
@@ -853,7 +878,7 @@ LITERT_C_API_COMMON_DEPS = [
     "//litert/c/internal:litert_runtime_api_export",
     "//litert/c/internal:litert_tensor_buffer_registry",
     "//litert/c/options:litert_cpu_options",
-    # copybara:uncomment "//litert/c/options/google:litert_google_tensor_privileged_options",
+    "//litert/c/options:litert_apple_coreai_options",
     "//litert/c/options:litert_arm_vulkan_ml_options",
     "//litert/c/options:litert_google_tensor_options_type",
     "//litert/c/options:litert_google_tensor_options",
@@ -862,6 +887,9 @@ LITERT_C_API_COMMON_DEPS = [
     "//litert/c/options:litert_qualcomm_options",
     "//litert/c/options:litert_intel_openvino_options",
     "//litert/c/options:litert_samsung_options",
+    # copybara:uncomment_begin(google-only)
+    # ":litert_google_tensor_privileged_options_for_c_api",
+    # copybara:uncomment_end
 ]
 
 LITERT_RUNTIME_C_API_DARWIN_FORCE_LINKOPTS = [
@@ -1122,7 +1150,7 @@ filegroup(
         ["litert_*.h"],
         exclude = ["litert_common.h"],
     ),
-    visibility = ["//litert/cc:__pkg__"],
+    visibility = ["//visibility:private"],
 )
 
 # This is cc_library target based on `libLiteRt.so`.

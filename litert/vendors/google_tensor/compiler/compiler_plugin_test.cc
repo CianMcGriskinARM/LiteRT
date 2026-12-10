@@ -23,8 +23,10 @@
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/c/litert_op_options.h"
 #include "litert/c/options/litert_google_tensor_options.h"
@@ -40,7 +42,15 @@
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/cc/litert_compiler_plugin.h"
+// copybara:uncomment_begin(google-only)
+// #ifdef BUILD_FOR_3P
+// #include "litert/vendors/google_tensor/compiler/google_tensor_options_3p.pb.h"
+// #else
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/compiler/google_tensor_options.pb.h"
+// copybara:uncomment_begin(google-only)
+// #endif  // BUILD_FOR_3P
+// copybara:uncomment_end
 
 namespace google_tensor {
 enum class FilterOutcome { kRunOnTpu, kDoNotRunOnTpu };
@@ -59,7 +69,7 @@ using ::testing::AllOf;
 using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::TempDir;
-using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 using ::third_party::odml::litert::litert::vendors::google_tensor::compiler::
     OpFilters;
 
@@ -70,14 +80,19 @@ TEST(TestGoogleTensorPlugin, GetConfigInfo) {
 
   ASSERT_STREQ(plugin.Api()->get_compiler_plugin_soc_manufacturer(), "Google");
 
+  const std::vector<std::string> expected_soc_models = {
+      "Tensor_G3", "Tensor_G4", "Tensor_G5", "Tensor_G6",
+  // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+      // "Tensor_G7",
+// #endif  // !BUILD_FOR_3P
+        // copybara:uncomment_end
+  };
+
   LiteRtParamIndex num_supported_soc_models;
   LITERT_ASSERT_OK(plugin.Api()->get_num_compiler_plugin_supported_models(
       plugin.Get(), &num_supported_soc_models));
-#ifdef EDGETPU_EXTERNAL_RELEASE_COMPILER
-  ASSERT_THAT(num_supported_soc_models, 4);
-#else
-  ASSERT_THAT(num_supported_soc_models, 5);
-#endif
+  ASSERT_EQ(num_supported_soc_models, expected_soc_models.size());
 
   std::vector<std::string> soc_model_names;
   for (int i = 0; i < num_supported_soc_models; ++i) {
@@ -86,13 +101,7 @@ TEST(TestGoogleTensorPlugin, GetConfigInfo) {
         plugin.Get(), i, &soc_model_name));
     soc_model_names.push_back(soc_model_name);
   }
-  EXPECT_THAT(
-      soc_model_names,
-      UnorderedElementsAre("Tensor_G3", "Tensor_G4", "Tensor_G5", "Tensor_G6",
-                           // copybara:uncomment_begin(google-only)
-                           // "Tensor_G7"
-                           // copybara:uncomment_end
-                           ));
+  EXPECT_THAT(soc_model_names, UnorderedElementsAreArray(expected_soc_models));
 }
 
 TEST(TestCallGoogleTensorPlugin, PartitionSimpleMultiAdd) {
@@ -354,15 +363,11 @@ TEST(TestCallGoogleTensorPlugin, PartitionUnsupportedCompositeOp) {
 
 void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
                               absl::string_view composite_name,
-                              size_t num_inputs = 3, size_t num_outputs = 1) {
+                              absl::Span<const LiteRtElementType> operand_types,
+                              absl::Span<const LiteRtElementType> result_types,
+                              bool is_quantized = false) {
   LiteRtOpT& composite = subgraph.EmplaceOp();
   composite.SetOpCode(kLiteRtOpCodeShloComposite);
-  for (size_t i = 0; i < num_inputs; ++i) {
-    litert::internal::AttachInput(&subgraph.EmplaceTensor(), composite);
-  }
-  for (size_t i = 0; i < num_outputs; ++i) {
-    litert::internal::AttachOutput(&subgraph.EmplaceTensor(), composite);
-  }
   ::tflite::StableHLOCompositeOptionsT opts;
   opts.name = std::string(composite_name);
   opts.decomposition_subgraph_index = 0;
@@ -370,6 +375,34 @@ void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
   options.type = tflite::BuiltinOptions2_StableHLOCompositeOptions;
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
+
+  for (const LiteRtElementType type : operand_types) {
+    LiteRtTensorT& input_tensor = subgraph.EmplaceTensor();
+    input_tensor.SetType(MakeRankedTensorType(type, {1, 4}));
+    if (is_quantized) {
+      input_tensor.SetQarams(MakePerTensorQuantization(0.05f, 128));
+    }
+    litert::internal::AttachInput(&input_tensor, composite);
+  }
+  for (const LiteRtElementType type : result_types) {
+    LiteRtTensorT& output_tensor = subgraph.EmplaceTensor();
+    output_tensor.SetType(MakeRankedTensorType(type, {1, 4}));
+    if (is_quantized) {
+      output_tensor.SetQarams(MakePerTensorQuantization(0.05f, 128));
+    }
+    litert::internal::AttachOutput(&output_tensor, composite);
+  }
+}
+
+void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
+                              absl::string_view composite_name,
+                              size_t num_inputs, size_t num_outputs = 1) {
+  const std::vector<LiteRtElementType> operand_types(num_inputs,
+                                                     kLiteRtElementTypeFloat32);
+  const std::vector<LiteRtElementType> result_types(num_outputs,
+                                                    kLiteRtElementTypeFloat32);
+  AddCompositeOpToSubgraph(subgraph, composite_name, operand_types,
+                           result_types);
 }
 
 void AddTflOpToSubgraph(LiteRtSubgraphT& subgraph, LiteRtOpCode op_code) {
@@ -383,8 +416,8 @@ TEST(TestCallGoogleTensorPlugin, PartitionMultipleSupportedCompositeOps) {
   auto& plugin = *plugin_or;
   LiteRtModelT model;
   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
 
   LiteRtOpListT selected_op_list;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
@@ -413,9 +446,9 @@ TEST(TestCallGoogleTensorPlugin, PartitionMixedMultipleCompositeOps) {
   auto& plugin = *plugin_or;
   LiteRtModelT model;
   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
 
   LiteRtOpListT selected_op_list;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
@@ -439,181 +472,240 @@ TEST(TestCallGoogleTensorPlugin, PartitionMixedMultipleCompositeOps) {
   EXPECT_STREQ(second_op_name, "odml.group_norm");
 }
 
-TEST(TestCallGoogleTensorPlugin, PartitionCompositeOpsWithInputValidation) {
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
-  LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
-                              options.GetOptions<GoogleTensorOptions>());
-  google_tensor_options.SetExperimentalEnableInputValidator(true);
-
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-
-  LiteRtModelT model;
-  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
-  // A plain TFL op is added to observe that non-composite ops still go through
-  // op support checks while composite validation is enabled.
-  AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
-  // `tfl.fake_quant` is listed in `kUnSupportedOps`, so it must never be
-  // selected regardless of which validation path runs.
-  AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
-
-  LiteRtOpListT selected_op_list;
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), /*soc_model=*/"Tensor_G5", &subgraph, &selected_op_list));
-  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
-      selected_op_list.Values();
-
-  // `odml.softmax` is unsupported, so the plugin falls back to static mapping
-  // and only the two supported composites plus the supported TFL op are
-  // selected.
-  ASSERT_EQ(selected_ops.size(), 3);
-  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloComposite);
-  EXPECT_EQ(selected_ops[1].first->OpCode(), kLiteRtOpCodeShloComposite);
-  EXPECT_EQ(selected_ops[2].first->OpCode(), kLiteRtOpCodeTflAdd);
-
-  const char* first_op_name = nullptr;
-  LITERT_ASSERT_OK(
-      LiteRtGetSHLOCompositeOpName(selected_ops[0].first, &first_op_name));
-  EXPECT_STREQ(first_op_name, "odml.rms_norm");
-
-  const char* second_op_name = nullptr;
-  LITERT_ASSERT_OK(
-      LiteRtGetSHLOCompositeOpName(selected_ops[1].first, &second_op_name));
-  EXPECT_STREQ(second_op_name, "odml.group_norm");
-}
-
-TEST(TestCallGoogleTensorPlugin, PartitionRejectsTwoOperandGroupNormComposite) {
-  for (const bool enable_input_validator : {false, true}) {
-    LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
-    LITERT_ASSERT_OK_AND_ASSIGN(Options options, Options::Create());
-    LITERT_ASSERT_OK_AND_ASSIGN(GoogleTensorOptions & google_tensor_options,
-                                options.GetOptions<GoogleTensorOptions>());
-    google_tensor_options.SetExperimentalEnableInputValidator(
-        enable_input_validator);
-
-    LITERT_ASSERT_OK_AND_ASSIGN(
-        auto litert_opts,
-        internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-    auto plugin_or = StaticallyLinkedPlugin::Create(
-        LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-    ASSERT_TRUE(plugin_or.HasValue());
-    auto& plugin = *plugin_or;
-
-    LiteRtModelT model;
-    LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-    AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/2,
-                             /*num_outputs=*/1);
-
-    LiteRtOpListT selected_op_list;
-    LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-        plugin.Get(), /*soc_model=*/"Tensor_G6", &subgraph, &selected_op_list));
-    EXPECT_TRUE(selected_op_list.Values().empty());
-  }
-}
-
-// `simple_reducemax_op.tflite` holds a single f32 `tfl.reduce_max`. That op is
-// absent from the static `kUnSupportedOps` list, but the input validator
-// rejects f32 reductions when float truncation is disabled. It therefore only
-// gets filtered out when the partitioner actually reaches the input validator.
-inline constexpr absl::string_view kFloatReduceMaxModel =
-    "simple_reducemax_op.tflite";
-
-TEST(TestCallGoogleTensorPlugin,
-     PartitionFloatReduceMaxWithoutInputValidation) {
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
-  LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
-                              options.GetOptions<GoogleTensorOptions>());
-  google_tensor_options.SetExperimentalEnableInputValidator(false);
-  google_tensor_options.SetFloatTruncationType(
-      kLiteRtGoogleTensorFloatTruncationTypeNoTruncation);
-
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-  ExtendedModel model = testing::LoadTestFileModel(kFloatReduceMaxModel);
-  LITERT_ASSERT_OK_AND_ASSIGN(Subgraph subgraph, model.Subgraph(0));
-
-  LiteRtOpListT selected_op_list;
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
-      &selected_op_list));
-  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
-      selected_op_list.Values();
-
-  // Only the static op support check runs, and it accepts `tfl.reduce_max`
-  // regardless of its element type.
-  ASSERT_EQ(selected_ops.size(), 1);
-  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflReduceMax);
-}
-
-TEST(TestCallGoogleTensorPlugin, PartitionFloatReduceMaxWithInputValidation) {
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
-  LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
-                              options.GetOptions<GoogleTensorOptions>());
-  google_tensor_options.SetExperimentalEnableInputValidator(true);
-  // The input validator only rejects f32 reductions when the compiler is not
-  // allowed to truncate them to a narrower float type.
-  google_tensor_options.SetFloatTruncationType(
-      kLiteRtGoogleTensorFloatTruncationTypeNoTruncation);
-
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-  ExtendedModel model = testing::LoadTestFileModel(kFloatReduceMaxModel);
-  LITERT_ASSERT_OK_AND_ASSIGN(Subgraph subgraph, model.Subgraph(0));
-
-  LiteRtOpListT selected_op_list;
-  // The input validator only runs for the chip revisions behind `Tensor_G5`
-  // and newer, so the soc model must be set explicitly.
-  ::testing::internal::CaptureStderr();
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
-      &selected_op_list));
-  const std::string log_output = ::testing::internal::GetCapturedStderr();
-  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
-      selected_op_list.Values();
-
-  // The subgraph has no composite op, so dynamic validation runs and the input
-  // validator reports the f32 `tfl.reduce_max` as unsupported.
-  //
-  // clang-format off
-  // Expected log output:
-  // INFO: [...] Partitioning summary: 0 ops on NPU, 1 ops offloaded to CPU ...
-  // INFO: [...] CPU-offloaded operations:
-  //   Op Index | Op Code                | Reason
-  //   ---------+------------------------+--------------------------------------
-  //   0        | tfl.reduce_max         | [tfl.reduce_max] The compiler ...
-  // clang-format on
-  EXPECT_EQ(selected_ops.size(), 0);
-  EXPECT_THAT(
-      log_output,
-      AllOf(HasSubstr("0 ops on NPU, 1 ops offloaded to CPU"),
-            HasSubstr("CPU-offloaded operations:"), HasSubstr("tfl.reduce_max"),
-            HasSubstr("f32"), Not(HasSubstr("Delegating unsupported"))));
-}
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// TEST(TestCallGoogleTensorPlugin, PartitionCompositeOpsWithInputValidation) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+// 
+//   LiteRtModelT model;
+//   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+//   AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+//   AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
+//   AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
+//   // A plain TFL op is added to observe that non-composite ops still go through
+//   // op support checks while composite validation is enabled.
+//   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
+//   // `tfl.fake_quant` is listed in `kUnSupportedOps`, so it must never be
+//   // selected regardless of which validation path runs.
+//   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
+// 
+//   LiteRtOpListT selected_op_list;
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", &subgraph, &selected_op_list));
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   // `odml.softmax` is unsupported, so the plugin falls back to static mapping
+//   // and only the two supported composites plus the supported TFL op are
+//   // selected.
+//   ASSERT_EQ(selected_ops.size(), 3);
+//   EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloComposite);
+//   EXPECT_EQ(selected_ops[1].first->OpCode(), kLiteRtOpCodeShloComposite);
+//   EXPECT_EQ(selected_ops[2].first->OpCode(), kLiteRtOpCodeTflAdd);
+// 
+//   const char* first_op_name = nullptr;
+//   LITERT_ASSERT_OK(
+//       LiteRtGetSHLOCompositeOpName(selected_ops[0].first, &first_op_name));
+//   EXPECT_STREQ(first_op_name, "odml.rms_norm");
+// 
+//   const char* second_op_name = nullptr;
+//   LITERT_ASSERT_OK(
+//       LiteRtGetSHLOCompositeOpName(selected_ops[1].first, &second_op_name));
+//   EXPECT_STREQ(second_op_name, "odml.group_norm");
+// }
+// 
+// TEST(TestCallGoogleTensorPlugin, PartitionRejectsTwoOperandGroupNormComposite) {
+//   for (const bool enable_input_validator : {false, true}) {
+//     LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+//     LITERT_ASSERT_OK_AND_ASSIGN(Options options, Options::Create());
+//     LITERT_ASSERT_OK_AND_ASSIGN(GoogleTensorOptions & google_tensor_options,
+//                                 options.GetOptions<GoogleTensorOptions>());
+//     google_tensor_options.SetExperimentalEnableInputValidator(
+//         enable_input_validator);
+// 
+//     LITERT_ASSERT_OK_AND_ASSIGN(
+//         auto litert_opts,
+//         internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//     auto plugin_or = StaticallyLinkedPlugin::Create(
+//         LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//     ASSERT_TRUE(plugin_or.HasValue());
+//     auto& plugin = *plugin_or;
+// 
+//     LiteRtModelT model;
+//     LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+//     AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/2,
+//                              /*num_outputs=*/1);
+// 
+//     LiteRtOpListT selected_op_list;
+//     LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//         plugin.Get(), /*soc_model=*/"Tensor_G6", &subgraph, &selected_op_list));
+//     EXPECT_TRUE(selected_op_list.Values().empty());
+//   }
+// }
+// 
+// TEST(TestCallGoogleTensorPlugin, PartitionCompositeOpsWithDataTypeValidation) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(Options options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(GoogleTensorOptions & google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       internal::LiteRtOptionsPtr litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       StaticallyLinkedPlugin plugin,
+//       StaticallyLinkedPlugin::Create(LrtGetCompilerContext(), /*env=*/nullptr,
+//                                      litert_opts.get()));
+// 
+//   LiteRtModelT model;
+//   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+//   // Op 0: `odml.rms_norm` with supported types [f32, f32] -> [f32]
+//   AddCompositeOpToSubgraph(
+//       subgraph, "odml.rms_norm",
+//       {kLiteRtElementTypeFloat32, kLiteRtElementTypeFloat32},
+//       {kLiteRtElementTypeFloat32});
+//   // Op 1: `odml.group_norm` with supported types [f32, f32, f32] -> [f32]
+//   AddCompositeOpToSubgraph(
+//       subgraph, "odml.group_norm",
+//       {kLiteRtElementTypeFloat32, kLiteRtElementTypeFloat32,
+//        kLiteRtElementTypeFloat32},
+//       {kLiteRtElementTypeFloat32});
+//   // Op 2: `odml.group_norm` with unsupported types [i32, f32, f32] -> [i32]
+//   AddCompositeOpToSubgraph(subgraph, "odml.group_norm",
+//                            {kLiteRtElementTypeInt32, kLiteRtElementTypeFloat32,
+//                             kLiteRtElementTypeFloat32},
+//                            {kLiteRtElementTypeInt32});
+//   // Op 3: `odml.rms_norm` with unquantized UInt8 (`ui8`) -> unsupported
+//   AddCompositeOpToSubgraph(subgraph, "odml.rms_norm",
+//                            {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+//                            {kLiteRtElementTypeUInt8}, /*is_quantized=*/false);
+//   // Op 4: `odml.rms_norm` with quantized UInt8 (`qui8`) -> supported
+//   AddCompositeOpToSubgraph(subgraph, "odml.rms_norm",
+//                            {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+//                            {kLiteRtElementTypeUInt8}, /*is_quantized=*/true);
+// 
+//   LiteRtOpListT selected_op_list;
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", &subgraph, &selected_op_list));
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   // Ops 0, 1, and 4 have supported data type combinations.
+//   ASSERT_EQ(selected_ops.size(), 3);
+//   EXPECT_EQ(selected_ops[0].first, subgraph.Ops()[0]);
+//   EXPECT_EQ(selected_ops[1].first, subgraph.Ops()[1]);
+//   EXPECT_EQ(selected_ops[2].first, subgraph.Ops()[4]);
+// }
+// // `simple_reducemax_op.tflite` holds a single f32 `tfl.reduce_max`. That op is
+// // absent from the static `kUnSupportedOps` list, but the input validator
+// // rejects f32 reductions when float truncation is disabled. It therefore only
+// // gets filtered out when the partitioner actually reaches the input validator.
+// inline constexpr absl::string_view kFloatReduceMaxModel =
+//     "simple_reducemax_op.tflite";
+// 
+// TEST(TestCallGoogleTensorPlugin,
+//      PartitionFloatReduceMaxWithoutInputValidation) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(false);
+//   google_tensor_options.SetFloatTruncationType(
+//       kLiteRtGoogleTensorFloatTruncationTypeNoTruncation);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+//   ExtendedModel model = testing::LoadTestFileModel(kFloatReduceMaxModel);
+//   LITERT_ASSERT_OK_AND_ASSIGN(Subgraph subgraph, model.Subgraph(0));
+// 
+//   LiteRtOpListT selected_op_list;
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
+//       &selected_op_list));
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   // Only the static op support check runs, and it accepts `tfl.reduce_max`
+//   // regardless of its element type.
+//   ASSERT_EQ(selected_ops.size(), 1);
+//   EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflReduceMax);
+// }
+// 
+// TEST(TestCallGoogleTensorPlugin, PartitionFloatReduceMaxWithInputValidation) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+//   // The input validator only rejects f32 reductions when the compiler is not
+//   // allowed to truncate them to a narrower float type.
+//   google_tensor_options.SetFloatTruncationType(
+//       kLiteRtGoogleTensorFloatTruncationTypeNoTruncation);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+//   ExtendedModel model = testing::LoadTestFileModel(kFloatReduceMaxModel);
+//   LITERT_ASSERT_OK_AND_ASSIGN(Subgraph subgraph, model.Subgraph(0));
+// 
+//   LiteRtOpListT selected_op_list;
+//   // The input validator only runs for the chip revisions behind `Tensor_G5`
+//   // and newer, so the soc model must be set explicitly.
+//   ::testing::internal::CaptureStderr();
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
+//       &selected_op_list));
+//   const std::string log_output = ::testing::internal::GetCapturedStderr();
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   // The subgraph has no composite op, so dynamic validation runs and the input
+//   // validator reports the f32 `tfl.reduce_max` as unsupported.
+//   //
+//   // clang-format off
+//   // Expected log output:
+//   // INFO: [...] Partitioning summary: 0 ops on NPU, 1 ops offloaded to CPU ...
+//   // INFO: [...] CPU-offloaded operations:
+//   //   Op Index | Op Code                | Reason
+//   //   ---------+------------------------+--------------------------------------
+//   //   0        | tfl.reduce_max         | [tfl.reduce_max] The compiler ...
+//   // clang-format on
+//   EXPECT_EQ(selected_ops.size(), 0);
+//   EXPECT_THAT(
+//       log_output,
+//       AllOf(HasSubstr("0 ops on NPU, 1 ops offloaded to CPU"),
+//             HasSubstr("CPU-offloaded operations:"), HasSubstr("tfl.reduce_max"),
+//             HasSubstr("f32"), Not(HasSubstr("Delegating unsupported"))));
+// }
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end
 
 TEST(TestCallGoogleTensorPlugin, LogsStaticPartitioningDiagnostics) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
@@ -646,9 +738,9 @@ TEST(TestCallGoogleTensorPlugin, LogsStaticPartitioningDiagnostics) {
   // Op 0: supported TFL op
   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
   // Op 1: supported composite op
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
   // Op 2: unsupported composite op
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
+  AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
   // Op 3: unsupported TFL op (in kUnSupportedOps)
   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
   // Op 4: supported TFL op excluded by user-provided op_filters_proto
@@ -707,39 +799,43 @@ TEST(TestCallGoogleTensorPlugin, LogsStaticPartitioningDiagnostics) {
                     HasSubstr("LITERT_MAX_LOGGED_OFFLOAD_REASONS")));
 }
 
-TEST(TestCallGoogleTensorPlugin,
-     PartitionUnsupportedDeviceSkipsInputValidation) {
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
-  LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
-                              options.GetOptions<GoogleTensorOptions>());
-  google_tensor_options.SetExperimentalEnableInputValidator(true);
-
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-
-  LiteRtModelT model;
-  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
-  AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
-
-  LiteRtOpListT selected_op_list;
-  // `Tensor_G3` is not supported by the input validator, so the plugin must
-  // skip dynamic validation and fall back to static op support checks.
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), /*soc_model=*/"Tensor_G3", &subgraph, &selected_op_list));
-  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
-      selected_op_list.Values();
-
-  ASSERT_EQ(selected_ops.size(), 1);
-  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
-}
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// TEST(TestCallGoogleTensorPlugin,
+//      PartitionUnsupportedDeviceSkipsInputValidation) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetOptions<GoogleTensorOptions>());
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+// 
+//   LiteRtModelT model;
+//   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+//   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
+//   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
+// 
+//   LiteRtOpListT selected_op_list;
+//   // `Tensor_G3` is not supported by the input validator, so the plugin must
+//   // skip dynamic validation and fall back to static op support checks.
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G3", &subgraph, &selected_op_list));
+//   const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+//       selected_op_list.Values();
+// 
+//   ASSERT_EQ(selected_ops.size(), 1);
+//   EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflAdd);
+// }
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end
 
 TEST(TestCallGoogleTensorPlugin, CompileWithExtraOptions) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
@@ -768,35 +864,39 @@ TEST(TestCallGoogleTensorPlugin, CompileWithExtraOptions) {
   };
 }
 
-TEST(TestCallGoogleTensorPlugin, PartitionWithInputValidator) {
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
-  LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
-                              options.GetGoogleTensorOptions());
-
-  google_tensor_options.SetExperimentalEnableInputValidator(true);
-
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
-
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-  auto model = testing::LoadTestFileModel("simple_multi_op.tflite");
-  LITERT_ASSERT_OK_AND_ASSIGN(auto subgraph, model.Subgraph(0));
-
-  LiteRtOpListT selected_op_list;
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
-      &selected_op_list));
-  const auto selected_ops = selected_op_list.Values();
-
-  // Verify compilation path with validator enabled succeeds.
-  // Add and Mul should be supported by default.
-  EXPECT_GT(selected_ops.size(), 0);
-}
+// copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
+// TEST(TestCallGoogleTensorPlugin, PartitionWithInputValidator) {
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto& google_tensor_options,
+//                               options.GetGoogleTensorOptions());
+// 
+//   google_tensor_options.SetExperimentalEnableInputValidator(true);
+// 
+//   LITERT_ASSERT_OK_AND_ASSIGN(
+//       auto litert_opts,
+//       internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+// 
+//   auto plugin_or = StaticallyLinkedPlugin::Create(
+//       LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+//   ASSERT_TRUE(plugin_or.HasValue());
+//   auto& plugin = *plugin_or;
+//   auto model = testing::LoadTestFileModel("simple_multi_op.tflite");
+//   LITERT_ASSERT_OK_AND_ASSIGN(auto subgraph, model.Subgraph(0));
+// 
+//   LiteRtOpListT selected_op_list;
+//   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+//       plugin.Get(), /*soc_model=*/"Tensor_G5", subgraph.Get(),
+//       &selected_op_list));
+//   const auto selected_ops = selected_op_list.Values();
+// 
+//   // Verify compilation path with validator enabled succeeds.
+//   // Add and Mul should be supported by default.
+//   EXPECT_GT(selected_ops.size(), 0);
+// }
+// #endif  // !BUILD_FOR_3P
+// copybara:uncomment_end
 
 }  // namespace
 }  // namespace litert

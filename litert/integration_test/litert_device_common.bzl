@@ -113,7 +113,7 @@ def make_path_args(spec):
 
 # COMMON
 
-def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = None, plugin = None, mh_user = None, host_libs = [], version_target_suffix = "", platform = "android"):
+def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = None, plugin = None, mh_user = None, host_libs = [], version_target_suffix = "", platform = "android", python_aot_compiler = None):
     """
     Defines a backend specification.
 
@@ -129,6 +129,8 @@ def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = 
         host_libs: A list of pre-built libraries for the host platform.
         version_target_suffix: Optional version suffix for generated target names.
         platform: Target OS platform ("android", "macos", or "windows").
+        python_aot_compiler: Optional executable label of a Python batch AOT compiler binary for
+            backends without a C++ compiler plugin.
 
     Returns:
         A struct representing the backend specification.
@@ -172,6 +174,7 @@ def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = 
         mh_user = mh_user,
         host_libs = host_libs,
         version_target_suffix = version_target_suffix,
+        python_aot_compiler = python_aot_compiler,
     )
 
 # QUALCOMM
@@ -329,7 +332,35 @@ def _MediatekSpec():
 
 # Intel OpenVino
 
-def _IntelOpenVinoSpec():
+def _IntelOpenVinoSpec(platform = "android"):
+    if platform == "windows":
+        return {
+            "intel_openvino": BackendSpec(
+                id = "intel_openvino",
+                platform = platform,
+                libs = [
+                    ("//litert/vendors/intel_openvino/dispatch:LiteRtDispatch", "PATH"),
+                    ("//litert/vendors/intel_openvino/compiler:LiteRtCompilerPlugin", "PATH"),
+                    # copybara:uncomment_begin(oss openvino)
+                    # ("@intel_openvino//:libopenvino_so", "PATH"),
+                    # ("@intel_openvino//:libopenvino_ir_frontend_so", "PATH"),
+                    # ("@intel_openvino//:libopenvino_tensorflow_lite_frontend_so", "PATH"),
+                    # ("@intel_openvino//:libopenvino_intel_npu_plugin_so", "PATH"),
+                    # ("//third_party/tbb:libtbb_so", "PATH"),
+                    # copybara:uncomment_end
+                ],
+                mh_devices = [{
+                    "model": "XPS 14 DA14260",
+                }],
+                soc_mh_devices = {
+                    "ptl": {
+                        "model": "XPS 14 DA14260",
+                    },
+                },
+                dispatch = "LiteRtDispatch",
+                plugin = "LiteRtCompilerPlugin",
+            ),
+        }
     return {
         "intel_openvino": BackendSpec(
             id = "intel_openvino",
@@ -530,26 +561,53 @@ def _GpuSpec(accelerator = "cl_gl", platform = "android"):
         ),
     }
 
+# copybara:uncomment_begin(google-only)
+# # APPLE COREAI
+#
+# def _AppleCoreAiSpec():
+#     return {
+#         "apple_coreai": BackendSpec(
+#             id = "apple_coreai",
+#             platform = "macos",
+#             libs = [
+#                 ("//litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib", "DYLD_LIBRARY_PATH"),
+#             ],
+#             mh_devices = [{
+#                 "host_os_version": "regex:(2[7-9]|[3-9][0-9])(\\..*)?",
+#             }],
+#             dispatch = "libLiteRtDispatch_AppleCoreAI_dylib",
+#             python_aot_compiler = "//litert/ats/google:apple_coreai_aot_compile",
+#         ),
+#     }
+#
+# copybara:uncomment_end
+
 # COMMON
 
 def _Specs(name, platform = "android"):
-    return (
+    specs = (
         _QualcommSpec() |
         _QualcommSpec("V79") |
         _GoogleTensorSpec() |
         _MediatekSpec() |
-        _IntelOpenVinoSpec() |
+        _IntelOpenVinoSpec(platform = platform) |
         _SamsungSpec() |
         _CpuSpec(platform = platform) |
         _GpuSpec() |
         _GpuSpec("metal", platform = "macos") |
         _GpuSpec("webgpu", platform = platform) |
         _ExampleSpec()
-    )[name]
+    )
+
+    # copybara:uncomment_begin(google-only)
+    # specs = specs | _AppleCoreAiSpec()
+    #
+    # copybara:uncomment_end
+    return specs[name]
 
 # Check if the backend maps to an NPU backend.
 def is_npu_backend(name):
-    return "qualcomm" in name or name in ["mediatek", "google_tensor", "intel_openvino", "samsung", "example"]
+    return "qualcomm" in name or name in ["mediatek", "google_tensor", "intel_openvino", "samsung", "apple_coreai", "example"]
 
 # Check if the backend maps to a GPU backend.
 def is_gpu_backend(name):
@@ -589,14 +647,38 @@ def get_mh_device(name, soc_key = None, platform = "android"):
 def get_host_libs(name, platform = "android"):
     return _Specs(name, platform = platform).host_libs
 
-# Public facing functions to get lib locations from a backend id. Can be used in flag creation.
-def dispatch_device_rlocation(backend_id):
-    spec = _Specs(backend_id)
+def dispatch_device_rlocation(backend_id, platform = "android"):
+    """Returns the on-device dispatch library directory for a backend.
+
+    Args:
+        backend_id: Backend identifier (e.g. "qualcomm", "intel_openvino").
+        platform: Target OS platform (defaults to "android").
+
+    Returns:
+        Directory path string suitable for `--dispatch_dir`.
+    """
+    spec = _Specs(backend_id, platform = platform)
+    if platform == "windows":
+        if spec.platform != "windows" or not spec.dispatch:
+            fail("Backend %r does not define a Windows dispatch library." % backend_id)
+        return "."
     return device_rlocation(spec.dispatch, True)
 
-# Public facing functions to get lib locations from a backend id. Can be used in flag creation.
-def plugin_device_rlocation(backend_id):
-    spec = _Specs(backend_id)
+def plugin_device_rlocation(backend_id, platform = "android"):
+    """Returns the on-device compiler plugin library directory for a backend.
+
+    Args:
+        backend_id: Backend identifier (e.g. "qualcomm", "intel_openvino").
+        platform: Target OS platform (defaults to "android").
+
+    Returns:
+        Directory path string suitable for `--plugin_dir`.
+    """
+    spec = _Specs(backend_id, platform = platform)
+    if platform == "windows":
+        if spec.platform != "windows" or not spec.plugin:
+            fail("Backend %r does not define a Windows plugin library." % backend_id)
+        return "."
     return device_rlocation(spec.plugin, True)
 
 # Get backend version suffix for target naming.

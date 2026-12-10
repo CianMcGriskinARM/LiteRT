@@ -18,6 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,19 +26,23 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/cl/cl_test.h"  // from @ml_drift
 #include "ml_drift/cl/inference_context.h"  // from @ml_drift
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/model_hints.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/selectors/convolution_selector.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
@@ -60,7 +65,12 @@ namespace litert::tensor {
 
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::ElementsAre;
+using ::testing::Field;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::SizeIs;
 
 using TensorMLD = Tensor<MlDriftMixinTag>;
@@ -338,6 +348,63 @@ TEST_F(MlDriftConversionTest, L2NormalizationReturnsUnimplemented) {
             absl::StatusCode::kUnimplemented);
 }
 
+TEST_F(MlDriftConversionTest, ClampOp) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+  TensorMLD output = Clamp(input, -1.0f, 2.0f);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto tensor_to_handle, AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+
+  EXPECT_THAT(model.nodes,
+              ElementsAre(testing::Truly([](const ml_drift::GpuNode& node) {
+                return node.name == "relu";
+              })));
+}
+
+TEST_F(MlDriftConversionTest, ClampWithInfiniteMaxLowersToUnboundedRelu) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+  TensorMLD output =
+      Clamp(input, -1.0f, std::numeric_limits<float>::infinity());
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto tensor_to_handle, AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+  EXPECT_THAT(model.nodes,
+              ElementsAre(testing::Truly([](const ml_drift::GpuNode& node) {
+                return node.name == "relu";
+              })));
+}
+
+// ML Drift's ReLU treats `activation_max <= 0` as unset and cannot safely pass
+// non-finite min uniforms under fast-math, so `Clamp` rejects such ranges.
+TEST_F(MlDriftConversionTest, ClampWithNonPositiveMaxReturnsUnimplemented) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (const auto& [min, max] :
+       {std::pair{-2.0f, 0.0f}, std::pair{-3.0f, -1.0f},
+        std::pair{-kInf, 2.0f}, std::pair{-kInf, kInf}}) {
+    TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+    TensorMLD output = Clamp(input, min, max);
+    EXPECT_EQ(AppendGpuModelBuilder(context_, {output}).status().code(),
+              absl::StatusCode::kUnimplemented)
+        << "[" << min << ", " << max << "]";
+  }
+}
+
 TEST_F(MlDriftConversionTest, LogisticOp) {
   TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
   TensorMLD output = Logistic(input);
@@ -543,6 +610,52 @@ TEST_F(MlDriftConversionTest, FullyConnectedOp) {
               })));
 }
 
+TEST_F(MlDriftConversionTest, BufferlessWeightStubTakesZeroPointsFromCache) {
+  // The `:scale:` descriptor a cold start persisted for "stub.weight".
+  ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> scales;
+  scales.shape = ml_drift::OHWI(4, 1, 1, 2);
+  scales.data.assign(8, 0.25f);
+  ml_drift::TensorDescriptor scale_desc;
+  ml_drift::ScaleOrZeroPointToTensorDesc(model_builder_->gpu_info(), scales,
+                                         ml_drift::DataType::kFloat32)
+      .CopyWithoutData(&scale_desc);
+  const int dt = static_cast<int>(ml_drift::DataType::kFloat32);
+  const std::string scale_key = absl::StrCat("stub.weight:scale:", dt);
+  const std::string zp_key = absl::StrCat("stub.weight:zp:", dt);
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared;
+    // The packed weight: bufferless stubs are only bound when it is cached.
+    shared.emplace("stub.weight", ml_drift::TensorDescriptor());
+    shared.emplace(scale_key, scale_desc);
+    ml_drift::GpuModelBuilder builder(model_builder_->gpu_info(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    MlDriftBuildContext ctx;
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    ctx.shared_weight_descriptors = &shared;
+    // A warm-cache stub of an affine (e.g. `Q4_K`) weight whose float zero
+    // points were all 0 on cold start, so that no `:zp:` was cached: no
+    // buffer, placeholder scales and non-zero placeholder zero points.
+    TensorMLD x({.type = Type::kFP32, .shape = {1, 2, 64}});
+    TensorMLD w({.name = "stub.weight",
+                 .type = Type::kI4,
+                 .shape = {4, 64},
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     std::vector<float>(8, 1.0f),
+                     ZeroPoints::Float(std::vector<float>(8, 1.0f)),
+                     /*block_size=*/32, /*quantized_dimension=*/0)});
+    ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 128), ml_drift::DataType::kUint8);
+    TensorMLD out = FullyConnected(x, w);
+    // The cached `:scale:` is bound and, since no `:zp:` was cached, the
+    // placeholder zero points don't make the kernel affine.
+    ASSERT_OK(AppendGpuModelBuilder(ctx, {out}));
+    EXPECT_TRUE(ctx.weight_name_to_handle.contains(scale_key));
+    EXPECT_FALSE(ctx.weight_name_to_handle.contains(zp_key));
+  }
+}
+
 TEST_F(MlDriftConversionTest, ReshapeOp) {
   TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
   TensorMLD output = Reshape(input, {1, 4});
@@ -671,6 +784,95 @@ TEST_F(MlDriftConversionTest, MulOp) {
               ElementsAre(testing::Truly([](const ml_drift::GpuNode& node) {
                 return node.name == "mul";
               })));
+}
+
+TEST_F(MlDriftConversionTest, MulConstantScalarFusesWithProducer) {
+  TensorMLD input1({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  TensorMLD input2({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  auto scalar_buf = OwningCpuBuffer::Copy<Type::kFP32>({0.5f});
+  TensorMLD scalar(
+      {.type = Type::kFP32, .shape = {1}, .buffer = std::move(scalar_buf)});
+  TensorMLD output = Mul(Add(input1, input2), scalar);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto tensor_to_handle,
+                                  AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input1.GetRaw()).id,
+      tensor_to_handle.at(input2.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+
+  // Scalar constant Mul lowers as a linkable elementwise op and fuses into Add,
+  // without a third (constant) input.
+  ASSERT_EQ(model.nodes.size(), 1);
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("mul"));
+  EXPECT_EQ(model.nodes[0].inputs.size(), 2);
+}
+
+TEST_F(MlDriftConversionTest, PowConstantLhsScalarUsesTwoInputPath) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  auto base_buf = OwningCpuBuffer::Copy<Type::kFP32>({2.0f});
+  TensorMLD base(
+      {.type = Type::kFP32, .shape = {1}, .buffer = std::move(base_buf)});
+  TensorMLD output = Pow(base, input);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto tensor_to_handle,
+                                  AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+  ASSERT_EQ(model.nodes.size(), 1);
+  // Two-input path keeps both constant LHS base and runtime RHS inputs.
+  EXPECT_EQ(model.nodes[0].inputs.size(), 2);
+}
+
+// Lowers `output` (computed from the single runtime `input`) and returns the
+// nodes of the resulting model.
+absl::StatusOr<std::vector<ml_drift::GpuNode>> LowerSingleInputModel(
+    MlDriftBuildContext& ctx, const TensorMLD& input, const TensorMLD& output) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto tensor_to_handle,
+                              AppendGpuModelBuilder(ctx, {output}));
+  ml_drift::GpuModel model;
+  LRT_TENSOR_RETURN_IF_ERROR(ctx.gpu_model_builder->GetGpuModel(
+      {tensor_to_handle.at(input.GetRaw()).id},
+      {tensor_to_handle.at(output.GetRaw()).id}, &model));
+  return std::move(model.nodes);
+}
+
+TEST_F(MlDriftConversionTest, SubConstantLhsScalarLowersAsSingleInputOp) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  TensorMLD scalar({.type = Type::kFP32,
+                    .shape = {1},
+                    .buffer = OwningCpuBuffer::Copy<Type::kFP32>({3.0f})});
+  TensorMLD output = Sub(scalar, input);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::vector<ml_drift::GpuNode> nodes,
+      LowerSingleInputModel(context_, input, output));
+  ASSERT_THAT(nodes, SizeIs(1));
+  EXPECT_THAT(nodes[0].inputs, SizeIs(1));
+}
+
+TEST_F(MlDriftConversionTest, MulFp16ConstantScalarLowersAsSingleInputOp) {
+  TensorMLD input({.type = Type::kFP16, .shape = {1, 2, 2, 4}});
+  TensorMLD scalar(
+      {.type = Type::kFP16,
+       .shape = {1},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP16>({fp16_t(0.5f)})});
+  TensorMLD output = Mul(input, scalar);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::vector<ml_drift::GpuNode> nodes,
+      LowerSingleInputModel(context_, input, output));
+  ASSERT_THAT(nodes, SizeIs(1));
+  EXPECT_THAT(nodes[0].inputs, SizeIs(1));
 }
 
 TEST_F(MlDriftConversionTest, DivOp) {
@@ -1990,6 +2192,63 @@ TEST_F(MlDriftConversionTest, DequantizeSymmetricPerChannelOpSkipsZeroPoints) {
   EXPECT_THAT(model.const_tensors, SizeIs(1));
 }
 
+TEST_F(MlDriftConversionTest, BufferlessWeightStubBindsSharedDescriptor) {
+  // Bufferless leaf stubs named like a cached weight bind its descriptor.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const ml_drift::BHWC shape,
+                                  ShapeToBHWC({1, 2, 4}));
+  ml_drift::TensorDescriptor cached(ml_drift::DataType::kFloat32,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kHWC);
+  cached.SetBHWCShape(shape);
+  absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared = {
+      {"w", cached}, {"v", cached}};
+  context_.shared_weight_descriptors = &shared;
+
+  TensorMLD w({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_handle,
+      GetTensorHandle(context_, w.GetRaw()));
+  EXPECT_EQ(w_handle.tensor_desc.GetBHWCShape(), shape);
+  ASSERT_TRUE(context_.weight_name_to_handle.contains("w"));
+  EXPECT_EQ(context_.weight_name_to_handle.at("w").id, w_handle.id);
+
+  // Other stubs of the same weight reuse the handle bound to its name.
+  TensorMLD w_again({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_again_handle,
+      GetTensorHandle(context_, w_again.GetRaw()));
+  EXPECT_EQ(w_again_handle.id, w_handle.id);
+  TensorMLD w_layout({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_layout_handle,
+      GetConstantTensorHandleInTensorLayout(context_, w_layout.GetRaw()));
+  EXPECT_EQ(w_layout_handle.id, w_handle.id);
+
+  // Stubs whose type, shape or layout differ from the cached descriptor fail.
+  TensorMLD wrong_type({.name = "w", .type = Type::kI32, .shape = {1, 2, 4}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_type.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  TensorMLD wrong_shape({.name = "w", .type = Type::kFP32, .shape = {1, 4, 2}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_shape.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  TensorMLD wrong_layout({.name = "w", .type = Type::kFP32, .shape = {8}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_layout.GetRaw(),
+                              /*create_if_not_found=*/true,
+                              /*create_linear_tensor=*/true),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // A weight already bound in a linear layout can't serve a [B]HWC use.
+  ml_drift::TensorDescriptor linear(ml_drift::DataType::kFloat32,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+  linear.SetBHWCShape(ml_drift::BHWC(1, 1, 1, 8));
+  context_.weight_name_to_handle["v"] = model_builder_->AddTensor(linear);
+  TensorMLD v({.name = "v", .type = Type::kFP32, .shape = {1, 2, 4}});
+  EXPECT_THAT(GetConstantTensorHandleInTensorLayout(context_, v.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  context_.shared_weight_descriptors = nullptr;
+}
+
 TEST_F(MlDriftConversionTest,
        BlockwiseQuantizationValidationAndAffineZeroPointLowering) {
   auto add_dummy_weight_handle = [&](TensorMLD& w) {
@@ -2117,6 +2376,266 @@ TEST_F(MlDriftConversionTest,
     TensorMLD out = FullyConnected(x, w);
     EXPECT_THAT(AppendGpuModelBuilder(context_, {out}).status(),
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST_F(MlDriftConversionTest, Int8ActivationFcMinTokensThresholdForIntel) {
+  auto build_int4_fc_model =
+      [&](const ml_drift::GpuInfo& gpu_info, int num_tokens,
+          bool expect_int8) -> absl::StatusOr<ml_drift::GpuModel> {
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(gpu_info, {},
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat16;
+    local_ctx.allow_8bit_convs = true;
+
+    TensorMLD x({.type = Type::kFP32, .shape = {1, num_tokens, 32}});
+    TensorMLD w({.name = "int4_prefill.weight",
+                 .type = Type::kI4,
+                 .shape = {8, 32},
+                 .quantization = std::make_shared<PerChannelAffineQuantization>(
+                     std::vector<float>(8, 0.25f), std::vector<int64_t>(8, 0),
+                     /*quantized_dimension=*/0)});
+    const auto w_handle = builder.AddTensor(ml_drift::BHWC(1, 1, 1, 8 * 32 / 2),
+                                            ml_drift::DataType::kUint8);
+    const auto sum_i_handle = builder.AddTensor(ml_drift::BHWC(1, 1, 1, 8),
+                                                ml_drift::DataType::kInt32);
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = w_handle;
+    local_ctx.weight_sum_i[w.GetRaw()] = sum_i_handle;
+
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto map,
+                                AppendGpuModelBuilder(local_ctx, {out}));
+    std::vector<ml_drift::ValueId> inputs = {map.at(x.GetRaw()).id,
+                                             w_handle.id};
+    if (expect_int8) {
+      inputs.push_back(sum_i_handle.id);
+    }
+    ml_drift::GpuModel model;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        builder.GetGpuModel(inputs, {map.at(out.GetRaw()).id}, &model));
+    return model;
+  };
+  const auto has_quantize_node =
+      Contains(Field(&ml_drift::GpuNode::name, HasSubstr("quantize")));
+
+  ml_drift::GpuInfo intel_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "intel xe-3lpg Intel(R) Arc(TM) B390 GPU", ml_drift::GpuApi::kOpenCl,
+      &intel_gpu);
+  intel_gpu.wave_mat_mul_ops.push_back(ml_drift::WaveMatMulOpDescriptor{
+      /*m_size=*/8,
+      /*n_size=*/16,
+      /*k_size=*/32,
+      /*left_type=*/ml_drift::DataType::kInt8,
+      /*right_type=*/ml_drift::DataType::kInt8,
+      /*result_type=*/ml_drift::DataType::kInt32});
+  ASSERT_TRUE(intel_gpu.IsIntel());
+  ASSERT_TRUE(ml_drift::SupportsConvolutionInt8(
+      intel_gpu, ml_drift::BHWC(1, 1, 1024, 32)));
+
+  // Through 1024 tokens, Intel skips dynamically INT8-quantized activations
+  // to avoid the cold dynamic-INT8 OpenCL compile overhead.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel intel_1024,
+      build_int4_fc_model(intel_gpu, /*num_tokens=*/1024,
+                          /*expect_int8=*/false));
+  EXPECT_FALSE(intel_1024.nodes.empty());
+  EXPECT_THAT(intel_1024.nodes, Not(has_quantize_node));
+
+  // At 2048 tokens, Intel crosses over to dynamically INT8-quantized
+  // activations.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel intel_2048,
+      build_int4_fc_model(intel_gpu, /*num_tokens=*/2048,
+                          /*expect_int8=*/true));
+  EXPECT_THAT(intel_2048.nodes, has_quantize_node);
+
+  // Non-Intel OpenCL GPUs retain the 128-token threshold.
+  ml_drift::GpuInfo adreno_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "Adreno (TM) 750", ml_drift::GpuApi::kOpenCl, &adreno_gpu);
+  adreno_gpu.opencl_info.extensions.push_back("cl_qcom_dot_product8");
+  ASSERT_FALSE(adreno_gpu.IsIntel());
+  ASSERT_TRUE(ml_drift::SupportsConvolutionInt8(adreno_gpu,
+                                                ml_drift::BHWC(1, 1, 128, 32)));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel adreno_127,
+      build_int4_fc_model(adreno_gpu, /*num_tokens=*/127,
+                          /*expect_int8=*/false));
+  EXPECT_THAT(adreno_127.nodes, Not(has_quantize_node));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel adreno_128,
+      build_int4_fc_model(adreno_gpu, /*num_tokens=*/128,
+                          /*expect_int8=*/true));
+  EXPECT_THAT(adreno_128.nodes, has_quantize_node);
+}
+
+TEST_F(MlDriftConversionTest,
+       LazyBlockwiseQuantizationUsesCacheWithoutMaterializing) {
+  auto make_desc = [&](std::vector<float> vals) {
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> t;
+    t.shape = ml_drift::OHWI(4, 1, 1, 2);
+    t.data = std::move(vals);
+    ml_drift::TensorDescriptor td = ml_drift::ScaleOrZeroPointToTensorDesc(
+        context_.gpu_model_builder->gpu_info(), t,
+        ml_drift::DataType::kFloat32);
+    ml_drift::TensorDescriptor dataless;
+    td.CopyWithoutData(&dataless);
+    return dataless;
+  };
+
+  // 1. Cached `:scale:` and `:zp:` are reused without materializing `bwq`.
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared;
+    const int dt = static_cast<int>(ml_drift::DataType::kFloat32);
+    shared.emplace(absl::StrCat("lazy_cached.weight:scale:", dt),
+                   make_desc(std::vector<float>(8, 0.25f)));
+    shared.emplace(absl::StrCat("lazy_cached.weight:zp:", dt),
+                   make_desc(std::vector<float>(8, -1.0f)));
+
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(context_.gpu_model_builder->gpu_info(),
+                                      ml_drift::ModelHints{},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat32;
+    local_ctx.shared_weight_descriptors = &shared;
+
+    int materialize_calls = 0;
+    using ZeroPointPresence = BlockwiseQuantization::ZeroPointPresence;
+    BlockwiseQuantization::LazyOptions lazy_options{
+        .zero_points = ZeroPointPresence::kMayHaveFloat,
+    };
+    auto bwq = BlockwiseQuantization::CreateLazily(
+        /*block_size=*/32, /*quantized_dimension=*/0, /*num_blocks=*/8,
+        [&]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+          ++materialize_calls;
+          return {.scales = std::vector<float>(8, 0.5f),
+                  .float_zero_points = std::vector<float>(8, -2.0f)};
+        },
+        lazy_options);
+    TensorMLD x({.type = Type::kFP32, .shape = {1, 2, 64}});
+    TensorMLD w({.name = "lazy_cached.weight",
+                 .type = Type::kI4,
+                 .shape = {4, 64},
+                 .buffer = std::vector<int4_t>(4 * 32, int4_t{0}),
+                 .quantization = bwq});
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 128), ml_drift::DataType::kUint8);
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto map,
+                                    AppendGpuModelBuilder(local_ctx, {out}));
+    EXPECT_EQ(materialize_calls, 0);
+    EXPECT_FALSE(bwq->IsMaterialized());
+    ml_drift::GpuModel model;
+    ASSERT_OK(
+        builder.GetGpuModel({map.at(x.GetRaw()).id,
+                             local_ctx.graph_tensor_to_handle[w.GetRaw()].id},
+                            {map.at(out.GetRaw()).id}, &model));
+    EXPECT_THAT(model.const_tensors, SizeIs(2));
+  }
+
+  // 2. Without cached descriptors, lazy `bwq` materializes on demand.
+  {
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(context_.gpu_model_builder->gpu_info(),
+                                      ml_drift::ModelHints{},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat32;
+
+    int materialize_calls = 0;
+    using ZeroPointPresence = BlockwiseQuantization::ZeroPointPresence;
+    BlockwiseQuantization::LazyOptions lazy_options{
+        .zero_points = ZeroPointPresence::kMayHaveFloat,
+    };
+    auto bwq = BlockwiseQuantization::CreateLazily(
+        /*block_size=*/32, /*quantized_dimension=*/0, /*num_blocks=*/8,
+        [&]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+          ++materialize_calls;
+          return {.scales = std::vector<float>(8, 0.5f),
+                  .float_zero_points = std::vector<float>(8, -2.0f)};
+        },
+        lazy_options);
+    TensorMLD x({.type = Type::kFP32, .shape = {1, 2, 64}});
+    TensorMLD w({.name = "lazy_uncached.weight",
+                 .type = Type::kI4,
+                 .shape = {4, 64},
+                 .buffer = std::vector<int4_t>(4 * 32, int4_t{0}),
+                 .quantization = bwq});
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 128), ml_drift::DataType::kUint8);
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto map,
+                                    AppendGpuModelBuilder(local_ctx, {out}));
+    EXPECT_EQ(materialize_calls, 1);
+    EXPECT_TRUE(bwq->IsMaterialized());
+    ml_drift::GpuModel model;
+    ASSERT_OK(
+        builder.GetGpuModel({map.at(x.GetRaw()).id,
+                             local_ctx.graph_tensor_to_handle[w.GetRaw()].id},
+                            {map.at(out.GetRaw()).id}, &model));
+    EXPECT_THAT(model.const_tensors, SizeIs(2));
+  }
+
+  // 3. Cached `:scale:` without `:zp:` for a float-ZP lazy weight falls
+  // through to materialize instead of dropping zero points.
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared;
+    const int dt = static_cast<int>(ml_drift::DataType::kFloat32);
+    shared.emplace(absl::StrCat("lazy_partial.weight:scale:", dt),
+                   make_desc(std::vector<float>(8, 0.25f)));
+
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(context_.gpu_model_builder->gpu_info(),
+                                      ml_drift::ModelHints{},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat32;
+    local_ctx.shared_weight_descriptors = &shared;
+
+    int materialize_calls = 0;
+    using ZeroPointPresence = BlockwiseQuantization::ZeroPointPresence;
+    BlockwiseQuantization::LazyOptions lazy_options{
+        .zero_points = ZeroPointPresence::kMayHaveFloat,
+    };
+    auto bwq = BlockwiseQuantization::CreateLazily(
+        /*block_size=*/32, /*quantized_dimension=*/0, /*num_blocks=*/8,
+        [&]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+          ++materialize_calls;
+          return {.scales = std::vector<float>(8, 0.5f),
+                  .float_zero_points = std::vector<float>(8, -2.0f)};
+        },
+        lazy_options);
+    TensorMLD x({.type = Type::kFP32, .shape = {1, 2, 64}});
+    TensorMLD w({.name = "lazy_partial.weight",
+                 .type = Type::kI4,
+                 .shape = {4, 64},
+                 .buffer = std::vector<int4_t>(4 * 32, int4_t{0}),
+                 .quantization = bwq});
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 128), ml_drift::DataType::kUint8);
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto map,
+                                    AppendGpuModelBuilder(local_ctx, {out}));
+    EXPECT_EQ(materialize_calls, 1);
+    EXPECT_TRUE(bwq->IsMaterialized());
+    EXPECT_TRUE(local_ctx.weight_name_to_handle.contains(
+        absl::StrCat("lazy_partial.weight:zp:", dt)));
+    ml_drift::GpuModel model;
+    ASSERT_OK(
+        builder.GetGpuModel({map.at(x.GetRaw()).id,
+                             local_ctx.graph_tensor_to_handle[w.GetRaw()].id},
+                            {map.at(out.GetRaw()).id}, &model));
+    EXPECT_THAT(model.const_tensors, SizeIs(2));
   }
 }
 

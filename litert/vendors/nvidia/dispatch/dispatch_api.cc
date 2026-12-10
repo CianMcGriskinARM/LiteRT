@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -76,6 +77,8 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -89,6 +92,8 @@
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
+#include "litert/vendors/nvidia/dispatch/in_place_state.h"
+#include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
@@ -106,6 +111,7 @@
 #include "NvInferVersion.h"
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/lut_linear.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -768,6 +774,11 @@ struct CudaTensorBufferInfo : HwMemoryInfo {
   // host_cache holds the device copy as of the last step (the dispatch
   // copied it): a read lock needs no download.
   bool host_current = false;
+  // Optional 4D [1, 1, rows, cols] bool attention mask shape hints from
+  // buffer creation/import (when tensor_type is provided).
+  bool is_bool_tensor = false;
+  int32_t mask_rows = 0;
+  int32_t mask_cols = 0;
 };
 
 struct NvidiaGreedySamplerContext {
@@ -817,6 +828,157 @@ bool PinnedHostStagingEnabled() {
 bool DeferredUploadEnabled() {
   const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD");
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+bool SparseMaskUploadEnabled() {
+  static const bool enabled = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_DISPATCH_SPARSE_MASK_UPLOAD");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+struct BoolMaskHint {
+  int32_t rows = 0;
+  int32_t cols = 0;
+};
+
+struct BoolMaskStagingSlot {
+  int32_t* host_bounds = nullptr;
+  int32_t* device_bounds = nullptr;
+  size_t capacity_rows = 0;
+  cudaEvent_t done = nullptr;
+  bool recorded = false;
+};
+
+struct BoolMaskStaging {
+  static constexpr size_t kNumSlots = 4;
+  BoolMaskStagingSlot slots[kNumSlots];
+  size_t next_slot = 0;
+};
+
+litert::nvidia::BoolMaskScanPool& DefaultBoolMaskScanPool() {
+  static auto* pool = new litert::nvidia::BoolMaskScanPool();
+  return *pool;
+}
+
+void PopulateBoolMaskMetadata(const LiteRtRankedTensorType* tensor_type,
+                              CudaTensorBufferInfo* info) {
+  if (tensor_type == nullptr || info == nullptr ||
+      tensor_type->element_type != kLiteRtElementTypeBool ||
+      tensor_type->layout.rank != 4) {
+    return;
+  }
+  const int32_t* dims = tensor_type->layout.dimensions;
+  if (dims[0] == 1 && dims[1] == 1 && dims[2] >= 2 && dims[3] >= 4096) {
+    info->is_bool_tensor = true;
+    info->mask_rows = dims[2];
+    info->mask_cols = dims[3];
+  }
+}
+
+bool EnsureBoolMaskStagingSlot(BoolMaskStagingSlot* slot, size_t rows) {
+  if (slot == nullptr) {
+    return false;
+  }
+  if (slot->done == nullptr) {
+    if (cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming) !=
+        cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      slot->done = nullptr;
+      return false;
+    }
+  }
+  if (rows <= slot->capacity_rows) {
+    return slot->host_bounds != nullptr && slot->device_bounds != nullptr;
+  }
+  if (slot->host_bounds != nullptr) {
+    cudaFreeHost(slot->host_bounds);
+    slot->host_bounds = nullptr;
+  }
+  if (slot->device_bounds != nullptr) {
+    cudaFree(slot->device_bounds);
+    slot->device_bounds = nullptr;
+  }
+  slot->capacity_rows = 0;
+  const size_t target_rows = std::max<size_t>(rows, 2048);
+  const size_t bounds_bytes = target_rows * 2 * sizeof(int32_t);
+  if (cudaMallocHost(reinterpret_cast<void**>(&slot->host_bounds),
+                     bounds_bytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    slot->host_bounds = nullptr;
+    return false;
+  }
+  if (cudaMalloc(reinterpret_cast<void**>(&slot->device_bounds),
+                 bounds_bytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    cudaFreeHost(slot->host_bounds);
+    slot->host_bounds = nullptr;
+    slot->device_bounds = nullptr;
+    return false;
+  }
+  slot->capacity_rows = target_rows;
+  return true;
+}
+
+// Compresses a large [rows, cols] 4D boolean mask to per-row single-interval
+// bounds when possible and reconstructs the mask on device. Returns false
+// without altering `dst_device` if the mask does not satisfy the single-run
+// boolean invariant so callers can fall back to `cudaMemcpyAsync`.
+Expected<bool> TryUploadSparseBoolMask(void* dst_device, const void* src_host,
+                                       size_t copy_bytes,
+                                       const BoolMaskHint& hint,
+                                       BoolMaskStaging* staging,
+                                       cudaStream_t stream,
+                                       size_t* uploaded_bytes) {
+  constexpr size_t kMinMaskUploadBytes = size_t{4} << 20;
+  if (!SparseMaskUploadEnabled() || dst_device == nullptr ||
+      src_host == nullptr || staging == nullptr ||
+      copy_bytes < kMinMaskUploadBytes || hint.rows < 2 || hint.cols < 4096) {
+    return false;
+  }
+  const size_t cols_u = static_cast<size_t>(hint.cols);
+  if (copy_bytes % cols_u != 0 ||
+      static_cast<size_t>(hint.rows) != copy_bytes / cols_u) {
+    return false;
+  }
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+      capture_status != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  BoolMaskStagingSlot& slot = staging->slots[staging->next_slot];
+  if (slot.recorded) {
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaEventSynchronize(slot.done),
+                                  "cudaEventSynchronize sparse mask slot"));
+    slot.recorded = false;
+  }
+  if (!EnsureBoolMaskStagingSlot(&slot, static_cast<size_t>(hint.rows))) {
+    return false;
+  }
+  if (!DefaultBoolMaskScanPool().Scan(static_cast<const uint8_t*>(src_host),
+                                      hint.rows, hint.cols, slot.host_bounds)) {
+    return false;
+  }
+  const size_t bounds_bytes =
+      static_cast<size_t>(hint.rows) * 2 * sizeof(int32_t);
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(cudaMemcpyAsync(slot.device_bounds, slot.host_bounds, bounds_bytes,
+                             cudaMemcpyHostToDevice, stream),
+             "cudaMemcpyAsync sparse mask bounds"));
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(LiteRtNvidiaLaunchFillBoolIntervals(dst_device, slot.device_bounds,
+                                                 hint.rows, hint.cols, stream),
+             "LiteRtNvidiaLaunchFillBoolIntervals"));
+  LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.done, stream),
+                                "cudaEventRecord sparse mask slot"));
+  slot.recorded = true;
+  staging->next_slot = (staging->next_slot + 1) % BoolMaskStaging::kNumSlots;
+  if (uploaded_bytes != nullptr) {
+    *uploaded_bytes += bounds_bytes;
+  }
+  return true;
 }
 
 // The CUDA tensor buffers by device pointer, for the invocations that read
@@ -939,7 +1101,9 @@ class CudaTensorBufferRegistry {
 
   // Uploads what the host wrote to the buffers at `handle`, in `stream`
   // order. Returns the bytes uploaded in `bytes`.
-  LiteRtStatus Upload(void* handle, cudaStream_t stream, size_t* bytes) {
+  LiteRtStatus Upload(void* handle, cudaStream_t stream, size_t* bytes,
+                      const BoolMaskHint* mask_hint = nullptr,
+                      BoolMaskStaging* mask_staging = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
@@ -948,6 +1112,30 @@ class CudaTensorBufferRegistry {
         continue;
       }
       const size_t copy_bytes = CopyBytes(*info);
+      BoolMaskHint effective_hint{};
+      bool has_hint = false;
+      if (mask_hint != nullptr) {
+        effective_hint = *mask_hint;
+        has_hint = true;
+      } else if (info->is_bool_tensor) {
+        effective_hint.rows = info->mask_rows;
+        effective_hint.cols = info->mask_cols;
+        has_hint = true;
+      }
+      if (has_hint && mask_staging != nullptr) {
+        auto sparse_uploaded = TryUploadSparseBoolMask(
+            info->memory_handle, info->host_cache, copy_bytes, effective_hint,
+            mask_staging, stream, bytes);
+        if (!sparse_uploaded) {
+          LITERT_LOG(LITERT_ERROR, "Sparse bool mask upload failed: %s",
+                     sparse_uploaded.Error().Message().c_str());
+          return sparse_uploaded.Error().Status();
+        }
+        if (*sparse_uploaded) {
+          info->host_dirty = false;
+          continue;
+        }
+      }
       // Pageable memory is staged before cudaMemcpyAsync returns; pinned
       // memory must stay as it is until the stream gets to the copy, which
       // the invocation waits for.
@@ -1393,7 +1581,6 @@ LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   RelaxedCaptureScope relaxed_capture;
   (void)device_id;
   (void)queue_id;
-  (void)tensor_type;
   if (hw_memory_info == nullptr || buffer_type != kNvidiaCudaTensorBufferType) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1403,6 +1590,7 @@ LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   }
   info->bytes = bytes;
   info->packed_bytes = packed_bytes;
+  PopulateBoolMaskMetadata(tensor_type, info);
   // The buffer size comes from the producer's requirements; when it is
   // smaller than the tensor's packed size the producer stores the tensor
   // more compactly (a float32 KV cache kept as FP16), and the device
@@ -1434,7 +1622,6 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   RelaxedCaptureScope relaxed_capture;
   (void)device_id;
   (void)queue_id;
-  (void)tensor_type;
   if (hw_memory_info == nullptr || buffer_type != kNvidiaCudaTensorBufferType) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1451,6 +1638,7 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   info->bytes = bytes;
   info->packed_bytes = packed_bytes;
   info->owns_handle = false;
+  PopulateBoolMaskMetadata(tensor_type, info);
   CudaTensorBufferRegistry::Get().Add(info);
   *hw_memory_info = info;
   return kLiteRtStatusOk;
@@ -2985,14 +3173,17 @@ int64_t DispatchSlotsWaitUs() {
   return wait;
 }
 
-// The same for a verify step (speculative decoding's): the engines reach
-// their verifies at different times (each drafts as many steps as it
-// accepted), so a verify waits briefly and otherwise runs alone.
+// The longest a verify step (speculative decoding's) waits, with the device
+// free, for the contexts that are due, when set (microseconds; 0: it launches
+// with the steps that are there); -1, the default: until each one's time
+// (DecodeSlotGroup::VerifyLaunchTime).
 int64_t DispatchSlotsVerifyWaitUs() {
   static const int64_t wait = [] {
     const char* value =
         std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS_VERIFY_WAIT_US");
-    return value != nullptr && value[0] != '\0' ? std::atoll(value) : 1000;
+    return value != nullptr && value[0] != '\0'
+               ? std::max<int64_t>(std::atoll(value), 0)
+               : -1;
   }();
   return wait;
 }
@@ -3237,6 +3428,7 @@ class SlotEngine {
         }
       }
     }
+    bool rebound = false;
     for (int s = 0; s < slots_; ++s) {
       for (size_t i = 0; i < per_slot; ++i) {
         const size_t at = s * per_slot + i;
@@ -3249,8 +3441,11 @@ class SlotEngine {
                        "Batched decode engine: a tensor address");
         }
         bound_[at] = address;
+        rebound = true;
       }
     }
+    rebinds_ += rebound ? 1 : 0;
+    if (rebound) launches_as_bound_ = 0;
     if (!aux_streams_.empty() && !aux_streams_set_) {
       context_->setAuxStreams(aux_streams_.data(),
                               static_cast<int32_t>(aux_streams_.size()));
@@ -3265,6 +3460,7 @@ class SlotEngine {
         CudaOk(cudaEventRecord(done_, stream_), "cudaEventRecord slots"));
     if (Profiled()) cudaEventRecord(profile_end_, stream_);
     ++launches_;
+    ++launches_as_bound_;
     return done_;
   }
 
@@ -3302,12 +3498,22 @@ class SlotEngine {
 
   int slots() const { return slots_; }
   uint64_t launches() const { return launches_; }
+  // The launches that bound an address anew (the first one included): each
+  // costs a capture of the engine's CUDA graph.
+  uint64_t rebinds() const { return rebinds_; }
+  // Whether the last launch was one of the first with its addresses: those
+  // take several times a launch's time (TensorRT-RTX prepares the context
+  // at its first execution and captures its CUDA graph at the next one with
+  // the same addresses).
+  bool last_launch_cold() const { return launches_as_bound_ <= 3; }
 
  private:
   SlotEngine() = default;
 
   int slots_ = 0;
   uint64_t launches_ = 0;
+  uint64_t rebinds_ = 0;
+  uint64_t launches_as_bound_ = 0;
   // The tensors' names and the addresses bound to them, slot by slot.
   std::vector<std::string> names_;
   std::vector<void*> bound_;
@@ -3339,6 +3545,8 @@ class SlotEngine {
 
 // The decode contexts of one decode artifact, and where their steps meet.
 class DecodeSlotGroup {
+  using Clock = std::chrono::steady_clock;
+
  public:
   // One step of a context: the device addresses of its inputs and outputs,
   // and an event recorded on its stream after its inputs.
@@ -3351,6 +3559,8 @@ class DecodeSlotGroup {
     // (wait for `done`), 2 alone.
     int outcome = 0;
     cudaEvent_t done = nullptr;
+    // When the step arrived (Step sets it).
+    std::chrono::steady_clock::time_point arrived;
   };
 
   static std::shared_ptr<DecodeSlotGroup> Join(
@@ -3371,16 +3581,33 @@ class DecodeSlotGroup {
       (*groups)[artifact] = group;
     }
     std::lock_guard<std::mutex> group_lock(group->mutex_);
-    group->last_seen_[participant] = Clock::time_point{};
+    group->members_[participant] = Member{};
     return group;
+  }
+
+  // A context that can take part in the group of `artifact` was made
+  // (`change` 1) or is gone (-1): how many there are.
+  static int Contexts(const std::string& artifact, int change) {
+    static std::mutex mutex;
+    static auto* counts = new std::unordered_map<std::string, int>();
+    std::lock_guard<std::mutex> lock(mutex);
+    return (*counts)[artifact] += change;
+  }
+
+  // Loads now, before the contexts' first steps, the batched engines that
+  // `contexts` contexts can fill.
+  void Preload(int contexts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Load(contexts);
   }
 
   // Whether no other context of the group stepped lately.
   bool Alone(const void* participant) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = Clock::now();
-    for (const auto& [other, seen] : last_seen_) {
-      if (other != participant && now - seen < std::chrono::milliseconds(50)) {
+    for (const auto& [other, member] : members_) {
+      if (other != participant &&
+          now - member.seen < std::chrono::milliseconds(50)) {
         return false;
       }
     }
@@ -3389,12 +3616,26 @@ class DecodeSlotGroup {
 
   void Leave(const void* participant) {
     std::lock_guard<std::mutex> lock(mutex_);
-    last_seen_.erase(participant);
-    interval_.erase(participant);
+    EndFlight(participant, Clock::now(), /*learn=*/false);
+    members_.erase(participant);
     cv_.notify_all();
   }
 
+  // The context's step ended (its stream is synchronized). A verify group
+  // learns from it how long a launch of that many steps takes and, at the
+  // context's next step, how long the context takes to come back.
+  void Completed(const void* participant) {
+    if (decode_) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    EndFlight(participant, Clock::now(), /*learn=*/true);
+  }
+
   ~DecodeSlotGroup() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
     if (loader_.joinable()) loader_.join();
     if (decisions_ > 0) {
       LITERT_LOG(LITERT_INFO,
@@ -3410,11 +3651,57 @@ class DecodeSlotGroup {
                  "on average from the first step's arrival to the launch",
                  static_cast<unsigned long long>(waits_), wait_ms_ / waits_);
     }
+    if (SlotEngine::Profiled() && profile_steps_ > 0) {
+      std::string sizes;
+      for (size_t n = 1; n < profile_batches_.size(); ++n) {
+        if (profile_batches_[n] == 0) continue;
+        char text[96];
+        std::snprintf(text, sizeof(text), " %zu: %llu (waited %.3f ms)", n,
+                      static_cast<unsigned long long>(profile_batches_[n]),
+                      profile_wait_ms_[n] / profile_batches_[n]);
+        sizes += text;
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch slots profile: %s group of %s: %llu steps, "
+                 "%llu alone by the measurement, %llu alone while the batched "
+                 "engines loaded, %llu measurements started, %llu of them "
+                 "given up; launches by steps gathered:%s",
+                 decode_ ? "decode" : "verify", artifact_.c_str(),
+                 static_cast<unsigned long long>(profile_steps_),
+                 static_cast<unsigned long long>(profile_alone_measured_),
+                 static_cast<unsigned long long>(profile_alone_loading_),
+                 static_cast<unsigned long long>(profile_measurements_),
+                 static_cast<unsigned long long>(profile_measurements_void_),
+                 sizes.c_str());
+      std::string times;
+      for (size_t n = 1; n < flight_time_.size(); ++n) {
+        if (flight_time_[n] == Clock::duration::zero()) continue;
+        char text[64];
+        std::snprintf(text, sizeof(text), " %zu: %.3f ms", n,
+                      Milliseconds(flight_time_[n]));
+        times += text;
+      }
+      if (!times.empty() || profile_thinks_ > 0) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA dispatch slots profile: a launch takes, by its "
+                   "steps:%s; a context came back %.3f ms after its step "
+                   "ended with the device free, on average of %llu steps; "
+                   "%llu times a context did not come when it was due",
+                   times.c_str(),
+                   profile_thinks_ > 0 ? profile_think_ms_ / profile_thinks_
+                                       : 0.0,
+                   static_cast<unsigned long long>(profile_thinks_),
+                   static_cast<unsigned long long>(profile_absences_));
+      }
+    }
     for (auto& [slots, engine] : engines_) {
       if (engine) {
         LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch: %llu batched decode steps of %d slots",
-                   static_cast<unsigned long long>(engine->launches()), slots);
+                   "NVIDIA dispatch: %llu batched %s steps of %d slots, %llu "
+                   "of them with new addresses",
+                   static_cast<unsigned long long>(engine->launches()),
+                   decode_ ? "decode" : "verify", slots,
+                   static_cast<unsigned long long>(engine->rebinds()));
       }
     }
   }
@@ -3424,200 +3711,489 @@ class DecodeSlotGroup {
   // arrival.done); false when the step is to run alone.
   Expected<bool> Step(Arrival& arrival) {
     std::unique_lock<std::mutex> lock(mutex_);
-    const auto now = Clock::now();
-    if (auto seen = last_seen_.find(arrival.participant);
-        seen != last_seen_.end() && seen->second != Clock::time_point{}) {
+    auto now = Clock::now();
+    Member& member = members_[arrival.participant];
+    // A step whose end was not reported (an error on its way) ends here.
+    EndFlight(arrival.participant, now, /*learn=*/false);
+    if (member.seen != Clock::time_point{}) {
       // The context's time from one step of this group to the next.
-      const auto gap = now - seen->second;
-      auto& interval = interval_[arrival.participant];
-      interval = gap < std::chrono::milliseconds(100) &&
-                         interval != Clock::duration::zero()
-                     ? (interval + gap) / 2
-                     : gap;
+      const auto gap = now - member.seen;
+      member.interval = gap < std::chrono::milliseconds(100) &&
+                                member.interval != Clock::duration::zero()
+                            ? (member.interval + gap) / 2
+                            : gap;
     }
-    last_seen_[arrival.participant] = now;
-    if (!Batching(now)) return false;
+    if (member.done != Clock::time_point{} && now - member.done < kAway &&
+        member.done_idle && member.done_launches == launches_) {
+      // Its time from a step's end to its next step, with no launch of the
+      // group on the device meanwhile: its drafting slows down several times
+      // beside another context's verify. Not after it was away, or took
+      // several times its usual time (a new conversation's prefill): that
+      // says nothing about a round.
+      const auto think = now - member.done;
+      if (member.think == Clock::duration::zero() || think < 4 * member.think) {
+        member.think = member.think == Clock::duration::zero()
+                           ? think
+                           : (3 * member.think + think) / 4;
+        group_think_ = group_think_ == Clock::duration::zero()
+                           ? think
+                           : (7 * group_think_ + think) / 8;
+        profile_think_ms_ += Milliseconds(think);
+        ++profile_thinks_;
+      }
+    }
+    member.seen = now;
+    member.absent = false;
+    arrival.arrived = now;
+    ++profile_steps_;
+    // A verify group's batched engines load once two of its contexts step,
+    // when they did not as the contexts were made (a decode group's at the
+    // first steps that arrive together: an engine that decodes with a
+    // drafter steps here once per conversation).
+    if (!decode_ && ActiveParticipants(now) >= 2) {
+      Load(static_cast<int>(ActiveParticipants(now)));
+    }
+    if (!Batching(now)) {
+      ++profile_alone_measured_;
+      Launched({arrival.participant}, now);
+      return false;
+    }
     pending_.push_back(&arrival);
-    if (pending_.size() == 1) first_arrival_ = now;
     cv_.notify_all();
-    const auto deadline =
-        first_arrival_ +
-        std::chrono::microseconds(decode_ ? DispatchSlotsWaitUs()
-                                          : DispatchSlotsVerifyWaitUs());
-    while (arrival.outcome == 0 &&
-           pending_.size() < ExpectedParticipants(Clock::now()) &&
-           static_cast<int>(pending_.size()) < DispatchSlots()) {
-      if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+    if (decode_) {
+      const auto deadline = pending_.front()->arrived +
+                            std::chrono::microseconds(DispatchSlotsWaitUs());
+      while (arrival.outcome == 0 &&
+             pending_.size() < ExpectedParticipants(Clock::now()) &&
+             static_cast<int>(pending_.size()) < DispatchSlots()) {
+        if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+      }
+    } else {
+      while (arrival.outcome == 0) {
+        now = Clock::now();
+        const auto launch = VerifyLaunchTime(now);
+        if (launch <= now) break;
+        cv_.wait_until(lock, launch);
+      }
     }
     if (arrival.outcome != 0) return arrival.outcome == 1;
     // This step runs the batch of the steps that arrived.
-    if (SlotEngine::Profiled()) {
-      wait_ms_ += std::chrono::duration<double, std::milli>(Clock::now() -
-                                                            first_arrival_)
-                      .count();
-      ++waits_;
-    }
+    now = Clock::now();
     std::vector<Arrival*> batch;
     batch.swap(pending_);
+    if (SlotEngine::Profiled()) {
+      Clock::time_point first = batch.front()->arrived;
+      for (Arrival* other : batch) first = std::min(first, other->arrived);
+      const double waited = Milliseconds(now - first);
+      wait_ms_ += waited;
+      ++waits_;
+      const size_t size = std::min(batch.size(), profile_batches_.size() - 1);
+      ++profile_batches_[size];
+      profile_wait_ms_[size] += waited;
+    }
     std::sort(batch.begin(), batch.end(), [](Arrival* a, Arrival* b) {
       return a->participant < b->participant;
     });
     SlotEngine* engine = nullptr;
     if (batch.size() >= 2) engine = EngineFor(static_cast<int>(batch.size()));
-    if (engine == nullptr) {
-      for (Arrival* other : batch) other->outcome = 2;
-      cv_.notify_all();
-      return false;
+    cudaEvent_t batch_done = nullptr;
+    bool batched = false;
+    if (engine != nullptr) {
+      std::vector<const std::vector<void*>*> inputs, outputs;
+      std::vector<cudaEvent_t> ready;
+      std::vector<const void*> participants;
+      for (Arrival* other : batch) {
+        inputs.push_back(other->inputs);
+        outputs.push_back(other->outputs);
+        ready.push_back(other->ready);
+        participants.push_back(other->participant);
+      }
+      auto done =
+          engine->Run(input_names_, output_names_, inputs, outputs, ready);
+      if (done) {
+        batched = true;
+        batch_done = *done;
+        Launched(participants, now);
+        if (engine->last_launch_cold() && !flights_.empty()) {
+          flights_.back().cold = true;
+        }
+      } else {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA dispatch: a batched decode step failed (%s); the "
+                   "steps run alone",
+                   done.Error().Message().c_str());
+      }
+    } else if (batch.size() >= 2) {
+      profile_alone_loading_ += batch.size();
     }
-    std::vector<const std::vector<void*>*> inputs, outputs;
-    std::vector<cudaEvent_t> ready;
     for (Arrival* other : batch) {
-      inputs.push_back(other->inputs);
-      outputs.push_back(other->outputs);
-      ready.push_back(other->ready);
-    }
-    auto done =
-        engine->Run(input_names_, output_names_, inputs, outputs, ready);
-    for (Arrival* other : batch) {
-      other->outcome = done ? 1 : 2;
-      other->done = done ? *done : nullptr;
+      other->outcome = batched ? 1 : 2;
+      other->done = batch_done;
+      if (!batched) Launched({other->participant}, now);
     }
     cv_.notify_all();
-    if (!done) {
-      LITERT_LOG(LITERT_WARNING,
-                 "NVIDIA dispatch: a batched decode step failed (%s); the "
-                 "steps run alone",
-                 done.Error().Message().c_str());
-      return false;
-    }
-    return true;
+    return batched;
   }
 
  private:
-  using Clock = std::chrono::steady_clock;
+  // A context of the group.
+  struct Member {
+    Clock::time_point seen;      // its last step's arrival
+    Clock::duration interval{};  // its time from one step to the next
+    // In a verify group: when its last step ended, whether the device was
+    // then free of the group's launches and how many launches there had
+    // been, how long it takes from a step's end to its next step when the
+    // device stays free (the round's drafting), and whether it did not come
+    // when it was due (it is waited for again once it has come).
+    Clock::time_point done;
+    bool done_idle = false;
+    uint64_t done_launches = 0;
+    Clock::duration think{};
+    bool in_flight = false;
+    bool absent = false;
+  };
+
+  // The steps of one launch of a verify group, on the device: a batched
+  // launch or one step alone.
+  struct Flight {
+    std::vector<const void*> members;
+    Clock::time_point launched;
+    // No other launch of the group overlapped it: its time is its own.
+    bool exclusive = true;
+    // One of an execution context's first launches: many times a launch's
+    // time, and not part of the group's batched rate.
+    bool cold = false;
+  };
+
+  // A context that takes longer than this to come back was away.
+  static constexpr std::chrono::milliseconds kAway{250};
+  // How long a context is waited for before any context's time from a
+  // step's end to its next step is known.
+  static constexpr std::chrono::milliseconds kFirstThink{2};
+  // The contexts that stepped within this are the group's active ones.
+  static constexpr std::chrono::milliseconds kActive{2000};
+  // No step waits longer than this for the others, whatever was learned.
+  static constexpr std::chrono::milliseconds kLongestWait{100};
+
+  static double Milliseconds(Clock::duration time) {
+    return std::chrono::duration<double, std::milli>(time).count();
+  }
+
+  // Under the lock, in a verify group: the steps of `members` are launched.
+  void Launched(std::vector<const void*> members, Clock::time_point now) {
+    if (decode_) return;
+    Flight flight;
+    flight.launched = now;
+    flight.exclusive = flights_.empty();
+    for (Flight& other : flights_) other.exclusive = false;
+    ++launches_;
+    for (const void* participant : members) {
+      auto member = members_.find(participant);
+      if (member != members_.end()) member->second.in_flight = true;
+    }
+    flight.members = std::move(members);
+    flights_.push_back(std::move(flight));
+  }
+
+  // Under the lock: the launch `participant` is part of ended (the first of
+  // its contexts to say so ends it for all of them).
+  void EndFlight(const void* participant, Clock::time_point now, bool learn) {
+    for (auto flight = flights_.begin(); flight != flights_.end(); ++flight) {
+      if (std::find(flight->members.begin(), flight->members.end(),
+                    participant) == flight->members.end()) {
+        continue;
+      }
+      const size_t steps = flight->members.size();
+      if (flight->cold) {
+        // What it took beyond a launch's time does not count against the
+        // batched rate being measured.
+        const auto usual = steps < flight_time_.size()
+                               ? flight_time_[steps]
+                               : Clock::duration::zero();
+        if (phase_ == Phase::kMeasureBatched &&
+            flight->launched > phase_start_) {
+          phase_start_ += std::max(now - flight->launched - usual,
+                                   Clock::duration::zero());
+        }
+      } else if (learn && flight->exclusive && steps < flight_time_.size()) {
+        // For the profile. The shortest time seen, rising slowly: a launch
+        // that shared the device with another engine's prefill took longer
+        // than its own.
+        const auto time = now - flight->launched;
+        auto& learned = flight_time_[steps];
+        learned = learned == Clock::duration::zero() || time < learned
+                      ? time
+                      : learned + (time - learned) / 16;
+      }
+      const std::vector<const void*> members = std::move(flight->members);
+      flights_.erase(flight);
+      if (flights_.empty()) free_since_ = now;
+      for (const void* other : members) {
+        auto member = members_.find(other);
+        if (member == members_.end()) continue;
+        member->second.in_flight = false;
+        member->second.done = learn ? now : Clock::time_point{};
+        member->second.done_idle = flights_.empty();
+        member->second.done_launches = launches_;
+      }
+      cv_.notify_all();
+      return;
+    }
+  }
+
+  // Under the lock, in a verify group: when the pending steps launch.
+  //
+  // The engines of a process reach their verifies when their rounds'
+  // drafting is done, each at its own time, and the device runs one launch
+  // after the other: launched as they come, the verifies queue, every one
+  // reads all the weights, and a context's drafting steps wait behind the
+  // other contexts' verifies, one verify per step. So the group keeps its
+  // contexts in step:
+  //  - While a launch of the group is on the device, the steps that arrive
+  //    gather (they would only queue behind it), and launch together when it
+  //    ends.
+  //  - With the device free, the launch waits for the contexts that are due:
+  //    those whose step ended lately come back after their drafting, which
+  //    takes about as long every round (Member::think, learned from the
+  //    rounds with the device free). Their drafting runs unhindered
+  //    meanwhile, and the next launch takes every context's step.
+  // A context that does not come by its time, and what coming late may
+  // cost, is not waited for until it has come again (its conversation ended,
+  // or it is in a prefill): a step never waits for a context that is not
+  // coming more than once. Where the contexts' own work between two verifies
+  // outweighs the verify, waiting for the slowest costs more than the
+  // launches save: Batching() measures that and runs the steps alone.
+  Clock::time_point VerifyLaunchTime(Clock::time_point now) {
+    // No more steps than the largest batched engine loaded takes.
+    if (pending_.size() >= static_cast<size_t>(loaded_slots_)) return now;
+    Clock::time_point first = pending_.front()->arrived;
+    for (const Arrival* other : pending_) {
+      first = std::min(first, other->arrived);
+    }
+    // A launch's end wakes the steps; the limit is for an end that is never
+    // reported.
+    if (!flights_.empty()) return first + kLongestWait;
+    // How late a context may come: half the time of the launch without it
+    // (half its own time again at least). That launch binds the batched
+    // engine of one slot less to another set of contexts nearly every time
+    // (its CUDA graph is captured again, about as long as the launch takes),
+    // and the context left behind loses most of a round.
+    const size_t steps = std::min(pending_.size(), flight_time_.size() - 1);
+    const Clock::duration late = std::max<Clock::duration>(
+        flight_time_[steps] / 2, std::chrono::milliseconds(1));
+    Clock::time_point launch = now;
+    for (auto& [participant, member] : members_) {
+      if (member.absent || member.done == Clock::time_point{} ||
+          now - member.done >= kAway ||
+          std::find_if(pending_.begin(), pending_.end(),
+                       [participant = participant](const Arrival* other) {
+                         return other->participant == participant;
+                       }) != pending_.end()) {
+        continue;
+      }
+      // A context that has no time of its own yet takes the others'.
+      const auto think = member.think != Clock::duration::zero()
+                             ? member.think
+                             : group_think_ != Clock::duration::zero()
+                                   ? group_think_
+                                   : Clock::duration(kFirstThink);
+      auto until = member.done + think + std::max(late, think / 2);
+      if (DispatchSlotsVerifyWaitUs() >= 0) {
+        until = std::min(until, std::max(first, free_since_) +
+                                    std::chrono::microseconds(
+                                        DispatchSlotsVerifyWaitUs()));
+      }
+      if (until <= now) {
+        member.absent = true;
+        ++profile_absences_;
+        continue;
+      }
+      launch = std::max(launch, until);
+    }
+    return std::min(launch, first + kLongestWait);
+  }
 
   // Whether this arrival is batched (under the lock). Batched steps win
   // where the device bounds the step; where each context's host work does
   // (E2B: a step's device time is below the host's work per token), the
   // contexts wait for the slowest one and their own steps, overlapping on the
   // device, go faster. So the group measures: the steps per second of all
-  // its contexts batched, then alone, each over a second after 0.3 s to
-  // settle, keeps the faster (batched unless alone is 3% faster) for 30 s,
-  // and measures again (and at once when the number of contexts stepping
-  // changes). Either way every step's outputs are the same.
+  // its contexts alone, then batched, each over 1.5 s after 0.5 s to settle
+  // (the contexts fall in step, or out of it), and batches when that is
+  // faster: by 2% to start batching, by anything to go on. Alone comes first
+  // because it is what the engines do without the group, so the measurement
+  // costs nothing where batching wins; where it loses by 15% and more, the
+  // batched part ends after 1 s. The decision is kept per number of active
+  // contexts (the ones that stepped in the last 2 s: a context between two
+  // conversations comes and goes, and the count of a moment changes every
+  // few milliseconds), for 30 s at first and twice as long each time a
+  // measurement confirms it, up to 8 minutes.
+  // A measurement during which the count changes is given up, and what the
+  // first launches of an execution context take beyond a launch's time is
+  // left out of one. Either way every step's outputs are the same.
   bool Batching(Clock::time_point now) {
     // Once the batched engines are loaded (they load in the background and
     // the steps run alone meanwhile).
-    if (!DispatchSlotsProbe() || !loaded_) return true;
-    const size_t active = ActiveParticipants(now);
+    if (!DispatchSlotsProbe() || loaded_slots_ < 2) return true;
+    const size_t active =
+        std::min(ActiveParticipants(now), decisions_by_active_.size() - 1);
     if (active < 2) return true;
-    if (active != probe_active_) {
-      probe_active_ = active;
-      StartPhase(Phase::kMeasureBatched, now);
+    Decision& decision = decisions_by_active_[active];
+    if (phase_ != Phase::kHold && active != measured_active_) {
+      phase_ = Phase::kHold;
+      ++profile_measurements_void_;
     }
-    constexpr auto kSettle = std::chrono::milliseconds(300);
-    constexpr auto kMeasure = std::chrono::milliseconds(1300);
+    constexpr auto kSettle = std::chrono::milliseconds(500);
+    constexpr auto kMeasure = std::chrono::milliseconds(2000);
+    constexpr auto kEarly = std::chrono::milliseconds(1500);
     constexpr auto kHold = std::chrono::seconds(30);
+    constexpr auto kLongestHold = std::chrono::seconds(480);
+    if (phase_ == Phase::kHold) {
+      if (decision.known && now < decision.until) return !decision.alone;
+      measured_active_ = active;
+      StartPhase(Phase::kMeasureAlone, now);
+      return false;
+    }
     const auto elapsed = now - phase_start_;
-    if (phase_ != Phase::kHold && elapsed >= kSettle) ++phase_steps_;
+    if (elapsed >= kSettle) ++phase_steps_;
     const double rate =
         elapsed > kSettle
             ? phase_steps_ /
                   std::chrono::duration<double>(elapsed - kSettle).count()
             : 0.0;
-    switch (phase_) {
-      case Phase::kMeasureBatched:
-        if (elapsed < kMeasure) return true;
-        batched_rate_ = rate;
-        StartPhase(Phase::kMeasureAlone, now);
-        return false;
-      case Phase::kMeasureAlone:
-        if (elapsed < kMeasure) return false;
-        alone_ = rate > batched_rate_ * 1.03;
-        LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch: %zu contexts step %.0f times per second "
-                   "batched, %.0f alone: %s",
-                   active, batched_rate_, rate, alone_ ? "alone" : "batched");
-        ++decisions_;
-        alone_decisions_ += alone_ ? 1 : 0;
-        StartPhase(Phase::kHold, now);
-        return !alone_;
-      case Phase::kHold:
-        if (elapsed < kHold) return !alone_;
-        StartPhase(Phase::kMeasureBatched, now);
-        return true;
+    if (phase_ == Phase::kMeasureAlone) {
+      if (elapsed < kMeasure) return false;
+      alone_rate_ = rate;
+      StartPhase(Phase::kMeasureBatched, now);
+      return true;
     }
-    return true;
+    if (elapsed < kMeasure &&
+        !(elapsed >= kEarly && rate < alone_rate_ * 0.85)) {
+      return true;
+    }
+    const bool was_batched = decision.known && !decision.alone;
+    const bool alone = !(rate > alone_rate_ * (was_batched ? 1.0 : 1.02));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch: %zu contexts step %.0f times per second "
+               "batched, %.0f alone: %s",
+               active, rate, alone_rate_, alone ? "alone" : "batched");
+    ++decisions_;
+    alone_decisions_ += alone ? 1 : 0;
+    decision.hold = decision.known && decision.alone == alone
+                        ? std::min<Clock::duration>(2 * decision.hold,
+                                                    kLongestHold)
+                        : Clock::duration(kHold);
+    decision.known = true;
+    decision.alone = alone;
+    decision.until = now + decision.hold;
+    phase_ = Phase::kHold;
+    return !alone;
   }
 
-  enum class Phase { kMeasureBatched, kMeasureAlone, kHold };
+  // kHold: no measurement under way (the decisions kept are followed).
+  enum class Phase { kMeasureAlone, kMeasureBatched, kHold };
+
+  // What a measurement decided for a number of active contexts, and until
+  // when it holds.
+  struct Decision {
+    bool known = false;
+    bool alone = false;
+    Clock::duration hold{};
+    Clock::time_point until;
+  };
 
   void StartPhase(Phase phase, Clock::time_point now) {
     phase_ = phase;
     phase_start_ = now;
     phase_steps_ = 0;
+    if (phase == Phase::kMeasureAlone) ++profile_measurements_;
   }
 
-  // The contexts that stepped in the last 50 ms: the ones a batch waits for.
-  // The contexts a batch waits for: those whose next step of this group is
-  // due, by their time from step to step (within twice it since their last
-  // one). A context that steps here now and then (speculative decoding's
-  // plain steps between its rounds, or one prefilling) is not waited for.
+  // The contexts a batch of decode steps waits for: those whose next step of
+  // this group is due, by their time from step to step (within twice it
+  // since their last one). A context that steps here now and then
+  // (speculative decoding's plain steps between its rounds, or one
+  // prefilling) is not waited for.
   size_t ExpectedParticipants(Clock::time_point now) const {
     size_t expected = 0;
-    for (const auto& [participant, seen] : last_seen_) {
-      const auto it = interval_.find(participant);
-      if (it == interval_.end()) continue;
-      const auto since = now - seen;
-      if (since < std::chrono::milliseconds(50) && since < 2 * it->second) {
+    for (const auto& [participant, member] : members_) {
+      if (member.interval == Clock::duration::zero()) continue;
+      const auto since = now - member.seen;
+      if (since < std::chrono::milliseconds(50) &&
+          since < 2 * member.interval) {
         ++expected;
       }
     }
     return expected;
   }
 
+  // The contexts that stepped in the last 2 s.
   size_t ActiveParticipants(Clock::time_point now) const {
     size_t active = 0;
-    for (const auto& [participant, seen] : last_seen_) {
-      if (now - seen < std::chrono::milliseconds(50)) ++active;
+    for (const auto& [participant, member] : members_) {
+      if (member.seen != Clock::time_point{} && now - member.seen < kActive) {
+        ++active;
+      }
     }
     return active;
   }
 
-  // The batched engine of `slots` slots, under the lock; null while the
-  // engines load (the steps run alone meanwhile). The first call starts a
-  // thread that loads the engines of every count, 2 to DispatchSlots(), so
-  // that no step waits for one to load and the measurements (Batching) see
-  // them all loaded.
-  SlotEngine* EngineFor(int slots) {
+  // Under the lock: has the loader thread load the batched engines of 2 to
+  // `contexts` slots (DispatchSlots() at most), so that no step waits for
+  // one to load. The steps run alone meanwhile, and the measurements
+  // (Batching) start with the first engine loaded.
+  void Load(int contexts) {
+    contexts = std::min(contexts, DispatchSlots());
+    if (contexts <= wanted_slots_) return;
+    wanted_slots_ = contexts;
     if (!loader_.joinable()) {
       int device = 0;
       cudaGetDevice(&device);
       loader_ = std::thread([this, device] { LoadEngines(device); });
     }
-    if (!loaded_) return nullptr;
+    cv_.notify_all();
+  }
+
+  // The batched engine of `slots` slots, under the lock; null while it
+  // loads (the steps run alone meanwhile).
+  SlotEngine* EngineFor(int slots) {
+    Load(decode_ ? DispatchSlots() : slots);
+    if (slots > loaded_slots_) return nullptr;
     auto it = engines_.find(slots);
     return it == engines_.end() ? nullptr : it->second.get();
   }
 
+  // The loader thread: the engines asked for (Load), opened without the
+  // lock and put in place under it.
   void LoadEngines(int device) {
     cudaSetDevice(device);
-    std::map<int, std::unique_ptr<SlotEngine>> engines;
-    for (int slots = 2; slots <= DispatchSlots(); ++slots) {
-      auto opened = SlotEngine::Open(
-          litert::nvidia::SlotArtifactPath(artifact_, slots), slots);
-      if (opened) {
-        engines[slots] = std::move(*opened);
-      } else {
-        LITERT_LOG(LITERT_WARNING,
-                   "NVIDIA dispatch: no batched engine of %d slots: %s", slots,
-                   opened.Error().Message().c_str());
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+      if (wanted_slots_ <= built_slots_) {
+        cv_.wait(lock);
+        continue;
       }
+      const int contexts = wanted_slots_;
+      for (int slots = 2; slots <= contexts && !stopping_; ++slots) {
+        if (engines_.find(slots) == engines_.end()) {
+          lock.unlock();
+          auto opened = SlotEngine::Open(
+              litert::nvidia::SlotArtifactPath(artifact_, slots), slots);
+          lock.lock();
+          if (opened) {
+            engines_[slots] = std::move(*opened);
+          } else {
+            LITERT_LOG(LITERT_WARNING,
+                       "NVIDIA dispatch: no batched engine of %d slots: %s",
+                       slots, opened.Error().Message().c_str());
+            engines_[slots] = nullptr;
+          }
+        }
+        // Usable from here on, the larger ones as they come.
+        loaded_slots_ = std::max(loaded_slots_, slots);
+      }
+      built_slots_ = std::max(built_slots_, contexts);
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    engines_ = std::move(engines);
-    loaded_ = true;
-    StartPhase(Phase::kMeasureBatched, Clock::now());
   }
 
   std::mutex mutex_;
@@ -3625,23 +4201,48 @@ class DecodeSlotGroup {
   std::string artifact_;
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;
-  std::unordered_map<const void*, Clock::time_point> last_seen_;
-  std::unordered_map<const void*, Clock::duration> interval_;
+  std::unordered_map<const void*, Member> members_;
   std::vector<Arrival*> pending_;
-  Clock::time_point first_arrival_;
+  // A verify group's launches on the device, the time of a launch by its
+  // steps, and its contexts' time from a step's end to their next step.
+  std::vector<Flight> flights_;
+  std::array<Clock::duration, 9> flight_time_ = {};
+  Clock::duration group_think_{};
+  uint64_t launches_ = 0;
+  // Since when the device is free of the group's launches.
+  Clock::time_point free_since_;
   std::map<int, std::unique_ptr<SlotEngine>> engines_;
   std::thread loader_;
-  bool loaded_ = false;  // under mutex_
+  // Under mutex_: the engines (2 to that many slots) asked for, the ones
+  // the loader is done with, and the ones the steps can use.
+  int wanted_slots_ = 0;
+  int built_slots_ = 0;
+  int loaded_slots_ = 0;
+  bool stopping_ = false;
   double wait_ms_ = 0.0;
   uint64_t waits_ = 0;
+  // LITERT_NVIDIA_DISPATCH_SLOTS_PROFILE: the steps that arrived, the ones
+  // that ran alone and why, the launches by the steps they gathered (one: a
+  // step no other joined in time) with their waits.
+  uint64_t profile_steps_ = 0;
+  uint64_t profile_alone_measured_ = 0;
+  uint64_t profile_alone_loading_ = 0;
+  uint64_t profile_measurements_ = 0;
+  uint64_t profile_measurements_void_ = 0;
+  uint64_t profile_absences_ = 0;
+  double profile_think_ms_ = 0.0;
+  uint64_t profile_thinks_ = 0;
+  std::array<uint64_t, 9> profile_batches_ = {};
+  std::array<double, 9> profile_wait_ms_ = {};
   bool decode_ = true;
-  // Batching(): the measurements.
-  Phase phase_ = Phase::kMeasureBatched;
+  // Batching(): the measurement under way and the decisions kept, by the
+  // number of active contexts.
+  Phase phase_ = Phase::kHold;
   Clock::time_point phase_start_;
   uint64_t phase_steps_ = 0;
-  size_t probe_active_ = 0;
-  double batched_rate_ = 0.0;
-  bool alone_ = false;
+  size_t measured_active_ = 0;
+  double alone_rate_ = 0.0;
+  std::array<Decision, 9> decisions_by_active_ = {};
   uint64_t decisions_ = 0;
   uint64_t alone_decisions_ = 0;
 };
@@ -3796,6 +4397,7 @@ class LiteRtDispatchInvocationContextT {
       slot_group_->Leave(this);
       slot_group_.reset();
     }
+    if (slot_context_counted_) DecodeSlotGroup::Contexts(aot_path_, -1);
     if (slot_ready_ != nullptr) cudaEventDestroy(slot_ready_);
     if (aot_residency_) {
       std::lock_guard<std::mutex> lock(aot_residency_->mutex);
@@ -3825,6 +4427,7 @@ class LiteRtDispatchInvocationContextT {
     DestroyStepFeed();
     DestroyDraftFeed();
     DestroyOwnGraphs();
+    DestroyBoolMaskStaging();
     DestroyExternalHeadResources();
     for (cudaStream_t aux_stream : aux_streams_) {
       cudaStreamDestroy(aux_stream);
@@ -4108,26 +4711,63 @@ class LiteRtDispatchInvocationContextT {
     DispatchCpuTimer input_setup_timer(profile);
     DispatchProfileMetrics profile_metrics;
 
+    input_ranges_.assign(input_handles_.size(), {nullptr, 0});
     for (int i = 0; i < static_cast<int>(input_handles_.size()); ++i) {
       LITERT_ASSIGN_OR_RETURN(auto* record,
                               device_context_->GetRecord(input_handles_[i]));
       LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
       transient_device_ptrs.Add(record);
+      input_ranges_[i] = {record->device_ptr, record->size};
+      BoolMaskHint mask_hint;
+      const BoolMaskHint* mask_hint_ptr = nullptr;
+      if (SparseMaskUploadEnabled() && record->size >= (size_t{4} << 20) &&
+          engine_ != nullptr && execution_context_ != nullptr &&
+          i < static_cast<int>(bytecode_.input_names.size())) {
+        const char* tensor_name = bytecode_.input_names[i].c_str();
+        if (tensor_name[0] != '\0' && engine_->getTensorDataType(tensor_name) ==
+                                          nvinfer1::DataType::kBOOL) {
+          const nvinfer1::Dims dims =
+              execution_context_->getTensorShape(tensor_name);
+          if (dims.nbDims == 4 && dims.d[0] == 1 && dims.d[1] == 1 &&
+              dims.d[2] >= 2 && dims.d[3] >= 4096 &&
+              dims.d[2] <= std::numeric_limits<int32_t>::max() &&
+              dims.d[3] <= std::numeric_limits<int32_t>::max()) {
+            mask_hint.rows = static_cast<int32_t>(dims.d[2]);
+            mask_hint.cols = static_cast<int32_t>(dims.d[3]);
+            mask_hint_ptr = &mask_hint;
+          }
+        }
+      }
       if (!record->direct_cuda_buffer) {
         ++profile_metrics.host_inputs;
-        profile_metrics.h2d_bytes += record->size;
         LITERT_ASSIGN_OR_RETURN(auto host,
                                 GetReadableHostPointer(record->tensor_buffer));
         locked.Add(host);
-        LITERT_RETURN_IF_ERROR(
-            CudaOk(cudaMemcpyAsync(record->device_ptr, host.host, record->size,
-                                   cudaMemcpyHostToDevice, stream_),
-                   "cudaMemcpyAsync H2D"));
+        bool sparse_uploaded = false;
+        if (mask_hint_ptr != nullptr) {
+          size_t uploaded = 0;
+          LITERT_ASSIGN_OR_RETURN(
+              sparse_uploaded,
+              TryUploadSparseBoolMask(record->device_ptr, host.host,
+                                      record->size, *mask_hint_ptr,
+                                      &mask_staging_, stream_, &uploaded));
+          if (sparse_uploaded) {
+            profile_metrics.h2d_bytes += uploaded;
+          }
+        }
+        if (!sparse_uploaded) {
+          profile_metrics.h2d_bytes += record->size;
+          LITERT_RETURN_IF_ERROR(CudaOk(
+              cudaMemcpyAsync(record->device_ptr, host.host, record->size,
+                              cudaMemcpyHostToDevice, stream_),
+              "cudaMemcpyAsync H2D"));
+        }
       } else {
         ++profile_metrics.direct_inputs;
         size_t uploaded = 0;
         LITERT_RETURN_IF_ERROR(CudaTensorBufferRegistry::Get().Upload(
-            record->cuda_handle, stream_, &uploaded));
+            record->cuda_handle, stream_, &uploaded, mask_hint_ptr,
+            &mask_staging_));
         profile_metrics.h2d_bytes += uploaded;
       }
       LITERT_ASSIGN_OR_RETURN(
@@ -4186,9 +4826,15 @@ class LiteRtDispatchInvocationContextT {
                   : ++profile_metrics.set_address_skips;
         }
       }
+      void* engine_output = record->device_ptr;
+      if (aliased_input_of_output_[i] < 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            engine_output,
+            StageOutputSharedWithInput(i, record->device_ptr, record->size));
+      }
       LITERT_ASSIGN_OR_RETURN(const bool did_bind,
                               BindTensorAddressIfNeeded(
-                                  bytecode_.output_names[i], record->device_ptr,
+                                  bytecode_.output_names[i], engine_output,
                                   &bound_output_ptrs_[i]));
       did_bind ? ++profile_metrics.set_address_calls
                : ++profile_metrics.set_address_skips;
@@ -4323,6 +4969,7 @@ class LiteRtDispatchInvocationContextT {
             : "cudaStreamSynchronize";
     LITERT_RETURN_IF_ERROR(
         CudaOk(cudaStreamSynchronize(stream_), sync_context));
+    if (slot_group_) slot_group_->Completed(this);
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
     }
@@ -4353,6 +5000,9 @@ class LiteRtDispatchInvocationContextT {
                             record->device_ptr, record->size);
         DumpDeviceBufferToFile("output", i, record->device_ptr, record->size);
       }
+    }
+    if (!debug_outputs_.empty()) {
+      WriteDebugOutputs();
     }
     if (DumpOutputsSpec() != nullptr) {
       // The KV caches are state: LiteRT-LM attaches one buffer as the cache
@@ -4539,6 +5189,7 @@ class LiteRtDispatchInvocationContextT {
     LogOwnGraphUse();
     DestroyStepFeed();
     DestroyOwnGraphs();
+    DestroyBoolMaskStaging();
     execution_context_.reset();
     runtime_config_.reset();
     runtime_cache_.reset();
@@ -4648,6 +5299,8 @@ class LiteRtDispatchInvocationContextT {
     litert::nvidia::EnsurePleTailPluginRegistered();
     litert::nvidia::EnsureInt8CacheWritePluginRegistered();
     litert::nvidia::EnsureMoePluginRegistered();
+    litert::nvidia::EnsureLutLinearPluginRegistered();
+    litert::nvidia::EnsureLutMoePluginRegistered();
     litert::nvidia::EnsureQkvNormRopePluginRegistered();
     litert::nvidia::EnsureQsaPluginsRegistered();
     litert::nvidia::EnsureQuantAttentionPluginRegistered();
@@ -4755,17 +5408,178 @@ class LiteRtDispatchInvocationContextT {
       LITERT_LOG(LITERT_INFO, "NVIDIA layer profiling enabled for %s",
                  bytecode_.function_name.c_str());
     }
+    if (const char* debug_dir =
+            std::getenv("LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR");
+        debug_dir != nullptr && debug_dir[0] != '\0') {
+      LITERT_RETURN_IF_ERROR(BindDebugOutputs(debug_dir));
+    }
     LITERT_RETURN_IF_ERROR(InitializeExternalHead());
+    if (SlotGroupCandidate() && !bytecode_.step_feed.has_value()) {
+      // An MTP verify's batched engines load while the process's engines
+      // do, from the second engine on, so that the engines' first rounds are
+      // batched: loading them beside the rounds takes several seconds (the
+      // device runs one launch after the other) and slows the rounds
+      // meanwhile. Only once the process has a drafter: without one its
+      // engines never verify, and the batched engines would be loaded for
+      // nothing (they load at the first verify steps otherwise).
+      slot_context_counted_ = true;
+      if (const int contexts = DecodeSlotGroup::Contexts(aot_path_, 1);
+          contexts >= 2 && DrafterMade().load()) {
+        LITERT_RETURN_IF_ERROR(JoinSlotGroup());
+        slot_group_->Preload(contexts);
+      }
+    } else if (DispatchSlots() >= 2 && !SlotGroupCandidate() &&
+               bytecode_.output_names.size() == 2 &&
+               bytecode_.input_names.size() <= 16) {
+      // A drafter's step: its logits and its projected activations from a
+      // handful of inputs (a prefill's, the other step without batched
+      // engines, has the model's caches as inputs and outputs).
+      DrafterMade().store(true);
+    }
     memory_profiler_.Log("context_initialize_end",
                          bytecode_.function_name.c_str());
     return {};
   }
 
+  // Whether an MTP drafter's context was made in this process.
+  static std::atomic<bool>& DrafterMade() {
+    static std::atomic<bool> made{false};
+    return made;
+  }
+
+  // Whether the step can be a slot of a batched step: a decode step, or
+  // another step the compiler built batched engines for (an MTP verify).
+  bool SlotGroupCandidate() const {
+    std::error_code exists_error;
+    return DispatchSlots() >= 2 && !bytecode_.trtllm_head.has_value() &&
+           !aot_path_.empty() && !own_graph_enabled_ &&
+           (bytecode_.step_feed.has_value() ||
+            std::filesystem::exists(
+                litert::nvidia::SlotArtifactPath(aot_path_, 2), exists_error));
+  }
+
+  Expected<void> JoinSlotGroup() {
+    slot_group_tried_ = true;
+    slot_group_ = DecodeSlotGroup::Join(
+        aot_path_, bytecode_.input_names, bytecode_.output_names,
+        bytecode_.step_feed.has_value(), this);
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaEventCreateWithFlags(&slot_ready_, cudaEventDisableTiming),
+               "cudaEventCreate slot ready"));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s takes part in batched decode steps of up "
+               "to %d slots",
+               bytecode_.function_name.c_str(), DispatchSlots());
+    return {};
+  }
+
+  // LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR=<dir>: the extra outputs of an
+  // engine built with LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS
+  // ("litert_debug_<entry>[_<match>]"), each bound to a buffer of its own and
+  // written after every invocation as <dir>/<function>/step<N>/<name>.raw
+  // and <name>.txt (TensorRT data type, dimensions).
+  Expected<void> BindDebugOutputs(const char* dir) {
+    debug_dir_ =
+        JoinPath(dir, SanitizeCacheComponent(bytecode_.function_name));
+    for (int e = 0; e < 256; ++e) {
+      for (int k = -1; k < 16; ++k) {
+        std::string name = "litert_debug_" + std::to_string(e);
+        if (k >= 0) {
+          name += "_" + std::to_string(k);
+        }
+        if (engine_->getTensorIOMode(name.c_str()) !=
+            nvinfer1::TensorIOMode::kOUTPUT) {
+          continue;
+        }
+        const nvinfer1::Dims dims = engine_->getTensorShape(name.c_str());
+        const nvinfer1::DataType type =
+            engine_->getTensorDataType(name.c_str());
+        size_t count = 1;
+        std::string shape;
+        for (int i = 0; i < dims.nbDims; ++i) {
+          count *= static_cast<size_t>(std::max<int64_t>(dims.d[i], 0));
+          shape += (i > 0 ? "," : "") + std::to_string(dims.d[i]);
+        }
+        size_t element_bytes = 4;
+        switch (type) {
+          case nvinfer1::DataType::kHALF:
+          case nvinfer1::DataType::kBF16:
+            element_bytes = 2;
+            break;
+          case nvinfer1::DataType::kINT8:
+          case nvinfer1::DataType::kUINT8:
+          case nvinfer1::DataType::kBOOL:
+          case nvinfer1::DataType::kFP8:
+            element_bytes = 1;
+            break;
+          case nvinfer1::DataType::kINT64:
+            element_bytes = 8;
+            break;
+          default:
+            break;
+        }
+        DebugOutput output;
+        output.name = name;
+        output.bytes = count * element_bytes;
+        output.meta = "type=" + std::to_string(static_cast<int>(type)) +
+                      " shape=" + shape + "\n";
+        void* device = nullptr;
+        LITERT_RETURN_IF_ERROR(CudaOk(
+            cudaMalloc(&device, std::max<size_t>(output.bytes, 1)),
+            "debug output buffer"));
+        output.device = std::shared_ptr<void>(device, cudaFree);
+        if (!execution_context_->setTensorAddress(name.c_str(), device)) {
+          return Error(kLiteRtStatusErrorRuntimeFailure,
+                       "Could not bind debug output " + name);
+        }
+        debug_outputs_.push_back(std::move(output));
+      }
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s writes its %zu debug outputs to %s",
+               bytecode_.function_name.c_str(), debug_outputs_.size(),
+               debug_dir_.c_str());
+    return {};
+  }
+
+  void WriteDebugOutputs() {
+    ++debug_step_;
+    const std::string step_dir =
+        JoinPath(debug_dir_, "step" + std::to_string(debug_step_));
+    std::error_code directory_error;
+    std::filesystem::create_directories(step_dir, directory_error);
+    cudaStreamSynchronize(stream_);
+    for (const auto& output : debug_outputs_) {
+      std::vector<unsigned char> host(output.bytes);
+      if (cudaMemcpy(host.data(), output.device.get(), host.size(),
+                     cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        continue;
+      }
+      const std::string base = JoinPath(step_dir, output.name);
+      if (!WriteBinaryFile(base + ".raw", host.data(), host.size()) ||
+          !WriteBinaryFile(base + ".txt", output.meta.data(),
+                           output.meta.size())) {
+        LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch could not write %s",
+                   base.c_str());
+      }
+    }
+  }
+
   // Outputs of in-place KV cache updates alias a network input; the engine
   // requires both to be bound to the same device address.
+  //
+  // Other outputs are states that a plugin of the engine writes over one of
+  // its inputs when both are bound to one buffer, which the compiler marks in
+  // their names (cache_layout.h, InPlaceStateInput): TensorRT knows no alias
+  // for them. Bound to that input's buffer they are left there
+  // (StageOutputSharedWithInput).
   Expected<void> RecordAliasedOutputs() {
     aliased_input_of_output_.assign(bytecode_.output_names.size(), -1);
+    in_place_input_of_output_.assign(bytecode_.output_names.size(), -1);
+    bound_in_place_.assign(bytecode_.output_names.size(), false);
     size_t aliased = 0;
+    size_t in_place = 0;
     for (size_t i = 0; i < bytecode_.output_names.size(); ++i) {
       if (bytecode_.output_names[i].empty()) {
         continue;
@@ -4773,6 +5587,13 @@ class LiteRtDispatchInvocationContextT {
       const char* input_name =
           engine_->getAliasedInputTensor(bytecode_.output_names[i].c_str());
       if (input_name == nullptr) {
+        const int input =
+            litert::nvidia::InPlaceStateInput(bytecode_.output_names[i]);
+        if (InPlaceStatesEnabled() && input >= 0 &&
+            static_cast<size_t>(input) < bytecode_.input_names.size()) {
+          in_place_input_of_output_[i] = input;
+          ++in_place;
+        }
         continue;
       }
       const auto it = std::find(bytecode_.input_names.begin(),
@@ -4791,7 +5612,26 @@ class LiteRtDispatchInvocationContextT {
                  "their input buffers",
                  bytecode_.function_name.c_str(), aliased);
     }
+    if (in_place > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch %s: %zu outputs are states that a plugin "
+                 "updates in place of an input",
+                 bytecode_.function_name.c_str(), in_place);
+    }
     return {};
+  }
+
+  // LITERT_NVIDIA_DISPATCH_IN_PLACE_STATES=0 gives the states that the
+  // compiler marked as updated in place (RecordAliasedOutputs) buffers of
+  // their own again, copied back after each step: for telling an in-place
+  // update apart from what else a step does.
+  static bool InPlaceStatesEnabled() {
+    static const bool enabled = [] {
+      const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_IN_PLACE_STATES");
+      return value == nullptr || value[0] == '\0' ||
+             std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
   }
 
   // The step as one slot of a batched decode step (DecodeSlotGroup), when
@@ -4801,25 +5641,7 @@ class LiteRtDispatchInvocationContextT {
   Expected<bool> StepWithSlots() {
     if (!slot_group_ && !slot_group_tried_) {
       slot_group_tried_ = true;
-      // A decode step, or another step the compiler built batched engines
-      // for (an MTP verify).
-      std::error_code exists_error;
-      if (DispatchSlots() >= 2 && !bytecode_.trtllm_head.has_value() &&
-          !aot_path_.empty() && !own_graph_enabled_ &&
-          (bytecode_.step_feed.has_value() ||
-           std::filesystem::exists(
-               litert::nvidia::SlotArtifactPath(aot_path_, 2), exists_error))) {
-        slot_group_ = DecodeSlotGroup::Join(
-            aot_path_, bytecode_.input_names, bytecode_.output_names,
-            bytecode_.step_feed.has_value(), this);
-        LITERT_RETURN_IF_ERROR(CudaOk(
-            cudaEventCreateWithFlags(&slot_ready_, cudaEventDisableTiming),
-            "cudaEventCreate slot ready"));
-        LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch %s takes part in batched decode steps of "
-                   "up to %d slots",
-                   bytecode_.function_name.c_str(), DispatchSlots());
-      }
+      if (SlotGroupCandidate()) LITERT_RETURN_IF_ERROR(JoinSlotGroup());
     }
     if (!slot_group_) return false;
     LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot_ready_, stream_),
@@ -5856,6 +6678,19 @@ class LiteRtDispatchInvocationContextT {
     if (!PrefetchOutputsEnabled()) return {};
     constexpr size_t kMaxPrefetchBytes = 8u << 20;
     for (size_t i = 0; i < output_handles_.size(); ++i) {
+      // Never prefetch state outputs (in-place aliased KV caches, outputs
+      // staged because they share an input's memory, and states a plugin
+      // updates in the input's buffer): a one-time host read such as
+      // SaveContext gives them a pinned host cache, and prefetching would
+      // copy every small ring or recurrent state back to the host on every
+      // decode and verify step.
+      if ((i < aliased_input_of_output_.size() &&
+           aliased_input_of_output_[i] >= 0) ||
+          (i < staged_outputs_.size() &&
+           staged_outputs_[i].target != nullptr) ||
+          (i < bound_in_place_.size() && bound_in_place_[i])) {
+        continue;
+      }
       const auto handle = output_handles_[i];
       if (handle == 0) continue;
       LITERT_ASSIGN_OR_RETURN(auto* record, device_context_->GetRecord(handle));
@@ -7237,12 +8072,15 @@ class LiteRtDispatchInvocationContextT {
     void* arena = nullptr;
     cudaGraphExec_t exec = nullptr;
     int64_t replays = 0;
+    // Where the step's staged outputs are copied (StagedTargets).
+    std::vector<void*> staged_targets;
   };
 
   bool SameBindings(const OwnGraph& graph) const {
     return graph.inputs == bound_input_ptrs_ &&
            graph.outputs == bound_output_ptrs_ &&
-           graph.arena == bound_arena_ptr_;
+           graph.arena == bound_arena_ptr_ &&
+           graph.staged_targets == StagedTargets();
   }
 
   void DestroyOwnGraphs() {
@@ -7254,13 +8092,138 @@ class LiteRtDispatchInvocationContextT {
     own_graphs_.clear();
   }
 
+  void DestroyBoolMaskStaging() {
+    RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    for (BoolMaskStagingSlot& slot : mask_staging_.slots) {
+      if (slot.done != nullptr) {
+        if (slot.recorded) {
+          cudaEventSynchronize(slot.done);
+        }
+        cudaEventDestroy(slot.done);
+      }
+      if (slot.host_bounds != nullptr) {
+        cudaFreeHost(slot.host_bounds);
+      }
+      if (slot.device_bounds != nullptr) {
+        cudaFree(slot.device_bounds);
+      }
+      slot = BoolMaskStagingSlot{};
+    }
+    mask_staging_.next_slot = 0;
+  }
+
   // The engine, then the external head, on stream_.
   Expected<void> EnqueueDirect() {
     if (!execution_context_->enqueueV3(stream_)) {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "TensorRT enqueueV3 failed");
     }
+    LITERT_RETURN_IF_ERROR(CopyBackStagedOutputs());
     return LaunchExternalHead();
+  }
+
+  // An output bound to memory that one of the step's inputs uses, without
+  // the engine declaring it an in-place alias of that input: LiteRT-LM
+  // passes one buffer as a state's input and output (the Mamba2 SSM and
+  // convolution states). TensorRT takes an engine's inputs and outputs not
+  // to overlap: a kernel writing such an output may overwrite input values
+  // another has yet to read (Nemotron 3.5's prefill writes its SSM states
+  // transposed while reading the old ones, and read a few new values: up to
+  // 2% off at the next layers). Such an output goes to a buffer of its own,
+  // copied into LiteRT's buffer after the engine (CopyBackStagedOutputs).
+  // Not a state that the compiler marked as a plugin's update of the very
+  // input whose buffer it is bound to (RecordAliasedOutputs): the input has
+  // no other reader, and the plugin writes only what the step changes, where
+  // a buffer of its own costs the state's size in memory and two copies of
+  // it per step (a cache of a long context is hundreds of megabytes).
+  // Returns the address to bind the output to.
+  Expected<void*> StageOutputSharedWithInput(int index, void* device_ptr,
+                                             size_t size) {
+    if (staged_outputs_.size() < bytecode_.output_names.size()) {
+      staged_outputs_.resize(bytecode_.output_names.size());
+    }
+    StagedOutput& staged = staged_outputs_[index];
+    staged.target = nullptr;
+    bound_in_place_[index] = false;
+    const auto* begin = static_cast<const char*>(device_ptr);
+    bool shared = false;
+    for (const auto& [input_ptr, input_size] : input_ranges_) {
+      const auto* input_begin = static_cast<const char*>(input_ptr);
+      if (input_begin != nullptr && input_begin < begin + size &&
+          begin < input_begin + input_size) {
+        shared = true;
+        break;
+      }
+    }
+    if (!shared || size == 0) {
+      return device_ptr;
+    }
+    if (litert::nvidia::BoundInPlaceOfInput(input_ranges_,
+                                            in_place_input_of_output_[index],
+                                            device_ptr, size)) {
+      bound_in_place_[index] = true;
+      if (!staged.in_place_logged) {
+        staged.in_place_logged = true;
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA dispatch %s: output %s is updated in place of "
+                   "input %d (%zu bytes that are not copied)",
+                   bytecode_.function_name.c_str(),
+                   bytecode_.output_names[index].c_str(),
+                   in_place_input_of_output_[index], size);
+      }
+      return device_ptr;
+    }
+    if (staged.capacity < size) {
+      void* buffer = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(cudaMalloc(&buffer, size), "cudaMalloc staged output"));
+      staged.device = std::shared_ptr<void>(buffer, cudaFree);
+      staged.capacity = size;
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch %s: output %s shares an input's memory "
+                 "without an engine alias; the engine writes it to a buffer "
+                 "of its own (%zu bytes) copied back after each step",
+                 bytecode_.function_name.c_str(),
+                 bytecode_.output_names[index].c_str(), size);
+    }
+    staged.target = device_ptr;
+    staged.bytes = size;
+    return staged.device.get();
+  }
+
+  // The staged outputs' copies, up to kLiteRtNvidiaMaxCopies per kernel
+  // launch: a decode step of Nemotron 3.5 stages 23 convolution states of
+  // 72 KB, which as copies of their own cost it 0.9 ms.
+  Expected<void> CopyBackStagedOutputs() {
+    LiteRtNvidiaCopy copies[kLiteRtNvidiaMaxCopies];
+    int count = 0;
+    for (const auto& staged : staged_outputs_) {
+      if (staged.target == nullptr) {
+        continue;
+      }
+      copies[count++] = {staged.target, staged.device.get(), staged.bytes};
+      if (count == kLiteRtNvidiaMaxCopies) {
+        LITERT_RETURN_IF_ERROR(
+            CudaOk(LiteRtNvidiaLaunchCopies(copies, count, stream_),
+                   "LiteRtNvidiaLaunchCopies staged outputs"));
+        count = 0;
+      }
+    }
+    if (count > 0) {
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(LiteRtNvidiaLaunchCopies(copies, count, stream_),
+                 "LiteRtNvidiaLaunchCopies staged outputs"));
+    }
+    return {};
+  }
+
+  std::vector<void*> StagedTargets() const {
+    std::vector<void*> targets;
+    targets.reserve(staged_outputs_.size());
+    for (const auto& staged : staged_outputs_) {
+      targets.push_back(staged.target);
+    }
+    return targets;
   }
 
   // The step's work: enqueued directly, or (OwnCudaGraph) replayed from the
@@ -7291,7 +8254,8 @@ class LiteRtDispatchInvocationContextT {
       own_graphs_.erase(own_graphs_.begin());
     }
     own_graphs_.push_back(OwnGraph{bound_input_ptrs_, bound_output_ptrs_,
-                                   bound_arena_ptr_, nullptr, 0});
+                                   bound_arena_ptr_, nullptr, 0,
+                                   StagedTargets()});
     ++own_graph_direct_;
     return EnqueueDirect();
   }
@@ -8395,6 +9359,17 @@ class LiteRtDispatchInvocationContextT {
   TrtPtr<nvinfer1::IRuntimeConfig> runtime_config_;
   TrtPtr<nvinfer1::IExecutionContext> execution_context_;
   std::unique_ptr<litert::nvidia::TensorRtLayerProfiler> layer_profiler_;
+  // The engine's debug outputs (BindDebugOutputs), where they go, and this
+  // context's invocation count for their step directories.
+  struct DebugOutput {
+    std::string name;
+    std::shared_ptr<void> device;
+    size_t bytes = 0;
+    std::string meta;
+  };
+  std::vector<DebugOutput> debug_outputs_;
+  std::string debug_dir_;
+  int debug_step_ = 0;
   litert::nvidia::DispatchInvocationProfiler invocation_profiler_;
   cudaStream_t stream_ = nullptr;
   std::vector<cudaStream_t> aux_streams_;
@@ -8411,7 +9386,26 @@ class LiteRtDispatchInvocationContextT {
   std::vector<LiteRtTensorBufferHandle> output_handles_;
   std::vector<void*> bound_input_ptrs_;
   std::vector<void*> bound_output_ptrs_;
+  // This step's input memory, [address, bytes) per input.
+  std::vector<std::pair<void*, size_t>> input_ranges_;
+  // Outputs that share an input's memory without an engine alias
+  // (StageOutputSharedWithInput): the engine's buffer of each and where it
+  // is copied after the engine (target null when the output is not staged).
+  struct StagedOutput {
+    std::shared_ptr<void> device;
+    size_t capacity = 0;
+    void* target = nullptr;
+    size_t bytes = 0;
+    // Bound in place of its input instead, and said so once.
+    bool in_place_logged = false;
+  };
+  std::vector<StagedOutput> staged_outputs_;
   std::vector<int> aliased_input_of_output_;
+  // The input that each output is a plugin's in-place update of, by the
+  // compiler's mark (-1: none), and whether this step bound the output to
+  // that input's buffer (RecordAliasedOutputs, StageOutputSharedWithInput).
+  std::vector<int> in_place_input_of_output_;
+  std::vector<bool> bound_in_place_;
   void* head_weights_ = nullptr;
   void* head_scales_ = nullptr;
   void* head_input_bf16_ = nullptr;
@@ -8434,6 +9428,7 @@ class LiteRtDispatchInvocationContextT {
   std::string aot_path_;
   std::shared_ptr<DecodeSlotGroup> slot_group_;
   bool slot_group_tried_ = false;
+  bool slot_context_counted_ = false;
   cudaEvent_t slot_ready_ = nullptr;
   // UpdatesStateInPlace: decided, and the states it found.
   bool states_in_place_known_ = false;
@@ -8445,6 +9440,7 @@ class LiteRtDispatchInvocationContextT {
 
   // The outputs copied to their host caches by the step on the stream.
   std::vector<void*> prefetched_;
+  BoolMaskStaging mask_staging_;
 };
 
 namespace {

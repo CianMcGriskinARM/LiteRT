@@ -149,6 +149,10 @@ cc_library(
     name = "litert_google_tensor_options",
     srcs = ["litert_google_tensor_options.cc"],
     hdrs = ["litert_google_tensor_options.h"],
+    defines = select({
+        "//litert:build_for_3p": ["BUILD_FOR_3P"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":litert_google_tensor_options_type",
         "//litert/c:litert_common",
@@ -243,6 +247,35 @@ cc_test(
     srcs = ["litert_samsung_options_test.cc"],
     deps = [
         ":litert_samsung_options",
+        "//litert/test:matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# APPLE COREAI #################################################################################
+
+cc_library(
+    name = "litert_apple_coreai_options",
+    srcs = ["litert_apple_coreai_options.cc"],
+    hdrs = ["litert_apple_coreai_options.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_apple_coreai_options_test",
+    srcs = ["litert_apple_coreai_options_test.cc"],
+    deps = [
+        ":litert_apple_coreai_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_tensor_buffer_types",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",
     ],

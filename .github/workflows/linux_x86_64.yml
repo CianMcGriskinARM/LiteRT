@@ -27,7 +27,7 @@ jobs:
       run_build: ${{ steps.check.outputs.run_build }}
     steps:
       - if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.0
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           predicate-quantifier: 'some-with-excludes'
@@ -60,7 +60,7 @@ jobs:
     if: needs.check.outputs.run_build == 'true'
     runs-on: linux-x86-n4-16
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:d6b429665f5269698f88ccd00bcb8a6eb685332c302f08f29fe0738cd6a6610c
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
     steps:
       - name: Install Git LFS
         run: |
@@ -150,6 +150,25 @@ jobs:
             "-//litert/vendors/intel_openvino/compiler:decoder_test"
             "-//litert/vendors/intel_openvino/dispatch:dispatch_api_openvino_test"
             "-//litert/vendors/intel_openvino/compiler:openvino_compiler_plugin_test"
+            # Apple CoreAI: these tests import Apple's coreai-core SDK, which only the
+            # Python 3.14 lock file has; the Python 3.14 step below runs them. The
+            # other CoreAI tests run; the ones that need macOS 27+ are tagged manual or
+            # are incompatible with Linux.
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_backend_test"
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_opt_in_test"
+            "-//litert/python/aot/vendors/apple_coreai:specialize_tflite_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:compiler_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:composites_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:coreai_adapter_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:dtypes_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:fused_activation_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:lowering_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:quantization_test"
+            "-//litert/python/aot/vendors/apple_coreai/core/ops/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/testing/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/transforms/..."
+            "-//litert/vendors/apple_coreai/tools:aimodel_manifest_test"
+            "-//litert/vendors/apple_coreai/tools:aimodel_to_tflite_test"
             # Require TensorFlow. Only Internal CI 'cpu_full' tests them, on Linux
             # with LITERT_WITH_TENSORFLOW=1. macOS and Windows CI do not test them.
             "-//litert/compiler/..."
@@ -192,6 +211,22 @@ jobs:
             --repo_env=HERMETIC_PYTHON_VERSION=3.12 \
             //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so \
             //litert/vendors/intel_openvino/dispatch:libLiteRtDispatch_IntelOpenvino.so
+
+      - name: Run Apple CoreAI tests with the coreai-core SDK
+        # coreai-core is only in the Python 3.14 lock file, so the Python 3.12
+        # run above excludes the tests that import it. The other CoreAI tests
+        # run again here, mostly from the cache.
+        run: |
+          bazel test \
+            --config=public_cache \
+            --config=bulk_test_cpu \
+            --test_output=errors \
+            --keep_going \
+            --repo_env=USE_PYWRAP_RULES=True \
+            --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
+            -- \
+            //litert/vendors/apple_coreai/... \
+            //litert/python/aot/vendors/apple_coreai/...
 
   # A PR is accepted only if this check concludes "success" ("skipped" doesn't
   # count). So this job always runs, and passes if Presubmit-Linux passed or was

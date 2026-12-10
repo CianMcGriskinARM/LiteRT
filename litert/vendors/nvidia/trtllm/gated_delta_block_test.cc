@@ -1,0 +1,821 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_reference.h"
+
+namespace {
+
+namespace ref = litert::nvidia::gated_delta_reference;
+using Operands = ref::BlockOperands;
+
+struct CudaDeleter {
+  void operator()(void* pointer) const { cudaFree(pointer); }
+};
+using CudaAllocation = std::unique_ptr<void, CudaDeleter>;
+
+CudaAllocation Upload(const std::vector<float>& values) {
+  void* pointer = nullptr;
+  EXPECT_EQ(cudaMalloc(&pointer, values.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(pointer, values.data(), values.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  return CudaAllocation(pointer);
+}
+
+std::vector<float> Download(const void* pointer, size_t count) {
+  std::vector<float> values(count);
+  EXPECT_EQ(cudaMemcpy(values.data(), pointer, count * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return values;
+}
+
+// Deterministic values in [lo, hi).
+std::vector<float> Fill(size_t count, uint32_t seed, float lo, float hi) {
+  std::vector<float> values(count);
+  uint32_t x = seed * 2654435761u + 1;
+  for (auto& value : values) {
+    x = x * 1664525u + 1013904223u;
+    value = lo + (hi - lo) * static_cast<float>(x >> 8) / 16777216.0f;
+  }
+  return values;
+}
+
+Operands RandomOperands(const LiteRtNvidiaGatedDeltaBlockParams& p,
+                        uint32_t seed) {
+  const size_t n = p.tokens;
+  const size_t keys = static_cast<size_t>(p.key_heads) * p.key_dim;
+  const size_t values = static_cast<size_t>(p.value_heads) * p.value_dim;
+  Operands in;
+  in.conv_out = Fill(n * (2 * keys + values), seed, -1.0f, 1.0f);
+  in.zba = Fill(n * (values + 2 * p.value_heads), seed + 1, -4.0f, 4.0f);
+  in.a_log = Fill(p.value_heads, seed + 2, -2.0f, 0.5f);
+  in.dt_bias = Fill(p.value_heads, seed + 3, -1.0f, 1.0f);
+  in.norm_weight = Fill(p.value_dim, seed + 4, 0.5f, 1.5f);
+  in.state = Fill(static_cast<size_t>(p.value_heads) * p.key_dim * p.value_dim,
+                  seed + 5, -0.5f, 0.5f);
+  return in;
+}
+
+void ExpectNear(const std::vector<float>& got, const std::vector<float>& want,
+                float tolerance, const char* what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  for (size_t i = 0; i < got.size(); ++i) {
+    ASSERT_NEAR(got[i], want[i], tolerance * (1.0f + std::fabs(want[i])))
+        << what << " index " << i;
+  }
+}
+
+// The kernel's outputs for `in`, the new state in the state's own buffer
+// when `in_place`.
+struct Results {
+  std::vector<float> out, state;
+};
+
+void Launch(const LiteRtNvidiaGatedDeltaBlockParams& p, const Operands& in,
+            bool in_place, Results* results) {
+  const size_t values = static_cast<size_t>(p.value_heads) * p.value_dim;
+  const size_t workspace_bytes = LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p);
+  ASSERT_GT(workspace_bytes, 0u);
+  void* workspace = nullptr;
+  ASSERT_EQ(cudaMalloc(&workspace, workspace_bytes), cudaSuccess);
+  const CudaAllocation d_workspace(workspace);
+  auto d_conv = Upload(in.conv_out), d_zba = Upload(in.zba);
+  auto d_a_log = Upload(in.a_log), d_dt_bias = Upload(in.dt_bias);
+  auto d_norm = Upload(in.norm_weight), d_state = Upload(in.state);
+  CudaAllocation d_mask = in.mask.has_value() ? Upload(*in.mask) : nullptr;
+  auto d_out = Upload(std::vector<float>(p.tokens * values, 7.0f));
+  CudaAllocation d_new =
+      in_place ? CudaAllocation() : Upload(std::vector<float>(in.state.size()));
+  float* new_state =
+      static_cast<float*>(in_place ? d_state.get() : d_new.get());
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchGatedDeltaBlock(
+          &p, static_cast<const float*>(d_conv.get()),
+          static_cast<const float*>(d_zba.get()),
+          static_cast<const float*>(d_a_log.get()),
+          static_cast<const float*>(d_dt_bias.get()),
+          static_cast<const float*>(d_norm.get()),
+          static_cast<const float*>(d_state.get()),
+          static_cast<const float*>(d_mask.get()),
+          static_cast<float*>(d_out.get()), new_state, workspace, nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  results->out = Download(d_out.get(), p.tokens * values);
+  results->state = Download(new_state, in.state.size());
+}
+
+void RunBlock(LiteRtNvidiaGatedDeltaBlockParams p,
+              std::optional<std::vector<float>> mask, bool in_place) {
+  SCOPED_TRACE(::testing::Message()
+               << "tokens=" << p.tokens << " key_heads=" << p.key_heads
+               << " value_heads=" << p.value_heads << " dk=" << p.key_dim
+               << " dv=" << p.value_dim << " sigmoid=" << p.sigmoid_gate
+               << " masked=" << mask.has_value() << " in_place=" << in_place);
+  ASSERT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  Operands in = RandomOperands(p, /*seed=*/31 + p.tokens);
+  in.mask = std::move(mask);
+  std::vector<float> want_out, want_state;
+  ref::Block(p, in, want_out, want_state);
+  Results got;
+  ASSERT_NO_FATAL_FAILURE(Launch(p, in, in_place, &got));
+  ExpectNear(got.out, want_out, 2e-4f, "out");
+  ExpectNear(got.state, want_state, 2e-4f, "state");
+}
+
+// A mask that keeps the first `valid` of `tokens` rows.
+std::vector<float> RightPadded(int tokens, int valid) {
+  std::vector<float> mask(tokens, 0.0f);
+  std::fill(mask.begin(), mask.begin() + valid, 1.0f);
+  return mask;
+}
+
+constexpr float kEps = 1e-6f;
+
+TEST(GatedDeltaBlockTest, DecodeMatchesReference) {
+  // 24 value heads over 8 key heads of 128 x 128: many blocks of one row.
+  RunBlock({1, 8, 24, 128, 128, kEps, kEps, 0}, std::nullopt,
+           /*in_place=*/false);
+  RunBlock({1, 8, 24, 128, 128, kEps, kEps, 0}, std::nullopt,
+           /*in_place=*/true);
+  RunBlock({1, 4, 4, 64, 32, kEps, kEps, 0}, std::nullopt, /*in_place=*/true);
+  RunBlock({1, 1, 2, 256, 64, kEps, kEps, 0}, std::nullopt, /*in_place=*/true);
+}
+
+TEST(GatedDeltaBlockTest, PrefillMatchesReference) {
+  RunBlock({37, 2, 6, 128, 64, kEps, kEps, 0}, std::nullopt,
+           /*in_place=*/false);
+  RunBlock({128, 2, 6, 128, 128, kEps, kEps, 0}, std::nullopt,
+           /*in_place=*/true);
+  RunBlock({9, 4, 4, 64, 32, kEps, kEps, 0}, std::nullopt, /*in_place=*/false);
+  RunBlock({5, 1, 2, 256, 32, kEps, kEps, 0}, std::nullopt, /*in_place=*/true);
+}
+
+// Rows of more and of fewer values than a block has threads, and of a count
+// its warps do not divide.
+TEST(GatedDeltaBlockTest, ValueDimsAcrossTheBlockSize) {
+  for (int value_dim : {32, 96, 160, 256, 544}) {
+    RunBlock({7, 2, 4, 64, value_dim, kEps, kEps, 0}, std::nullopt,
+             /*in_place=*/true);
+  }
+}
+
+TEST(GatedDeltaBlockTest, SigmoidOutputGate) {
+  RunBlock({1, 2, 6, 128, 64, kEps, kEps, 1}, std::nullopt, /*in_place=*/true);
+  RunBlock({21, 2, 6, 128, 64, kEps, kEps, 1}, RightPadded(21, 13),
+           /*in_place=*/true);
+}
+
+TEST(GatedDeltaBlockTest, EpsilonsOfTheNorms) {
+  RunBlock({11, 2, 6, 128, 64, 1e-3f, 1e-2f, 0}, std::nullopt,
+           /*in_place=*/true);
+  RunBlock({11, 2, 6, 128, 64, 0.5f, 0.25f, 0}, std::nullopt,
+           /*in_place=*/true);
+}
+
+TEST(GatedDeltaBlockTest, MaskDropsRightPaddedRows) {
+  const LiteRtNvidiaGatedDeltaBlockParams p = {40, 2,    6,    128,
+                                               64, kEps, kEps, 0};
+  RunBlock(p, RightPadded(40, 17), /*in_place=*/true);
+  RunBlock(p, RightPadded(40, 40), /*in_place=*/false);
+  RunBlock(p, RightPadded(40, 1), /*in_place=*/false);
+  RunBlock(p, RightPadded(40, 0), /*in_place=*/true);
+  // More rows than the valid length's block has threads.
+  RunBlock({600, 1, 1, 64, 32, kEps, kEps, 0}, RightPadded(600, 431),
+           /*in_place=*/true);
+}
+
+// A mask may drop rows before the last one it keeps: the valid length covers
+// them, and they go by their zeroed query and gates.
+TEST(GatedDeltaBlockTest, MaskWithHoles) {
+  std::vector<float> mask = RightPadded(24, 19);
+  for (int t : {0, 5, 6, 11}) mask[t] = 0.0f;
+  RunBlock({24, 2, 6, 128, 64, kEps, kEps, 0}, mask, /*in_place=*/true);
+  RunBlock({24, 2, 6, 128, 64, kEps, kEps, 1}, mask, /*in_place=*/false);
+}
+
+// A masked chunk leaves the state as it was and outputs zeros, whatever its
+// rows hold.
+TEST(GatedDeltaBlockTest, DroppedRowsAreZeroAndLeaveTheState) {
+  const LiteRtNvidiaGatedDeltaBlockParams p = {12, 2,    6,    128,
+                                               64, kEps, kEps, 0};
+  Operands in = RandomOperands(p, /*seed=*/77);
+  in.mask = RightPadded(12, 5);
+  Results first;
+  ASSERT_NO_FATAL_FAILURE(Launch(p, in, /*in_place=*/true, &first));
+  const size_t values = static_cast<size_t>(p.value_heads) * p.value_dim;
+  for (size_t i = 5 * values; i < first.out.size(); ++i) {
+    ASSERT_EQ(first.out[i], 0.0f) << "out " << i;
+  }
+  // Other values in the dropped rows change nothing.
+  const size_t width =
+      2 * static_cast<size_t>(p.key_heads) * p.key_dim + values;
+  const size_t gates = values + 2 * p.value_heads;
+  for (size_t i = 5 * width; i < in.conv_out.size(); ++i) in.conv_out[i] = 3.0f;
+  for (size_t i = 5 * gates; i < in.zba.size(); ++i) in.zba[i] = -2.0f;
+  Results second;
+  ASSERT_NO_FATAL_FAILURE(Launch(p, in, /*in_place=*/false, &second));
+  ASSERT_EQ(first.out, second.out);
+  ASSERT_EQ(first.state, second.state);
+  // And with no row kept, the state is the one that came in.
+  in.mask = RightPadded(12, 0);
+  Results none;
+  ASSERT_NO_FATAL_FAILURE(Launch(p, in, /*in_place=*/true, &none));
+  ASSERT_EQ(none.state, in.state);
+  ASSERT_EQ(none.out, std::vector<float>(none.out.size(), 0.0f));
+}
+
+// A decode step under a mask takes no valid length: a dropped row goes by its
+// zeroed query and gates alone.
+TEST(GatedDeltaBlockTest, MaskedDecodeStep) {
+  const LiteRtNvidiaGatedDeltaBlockParams p = {1, 2, 6, 128, 64, kEps, kEps, 0};
+  RunBlock(p, std::vector<float>{1.0f}, /*in_place=*/true);
+  RunBlock(p, std::vector<float>{0.0f}, /*in_place=*/true);
+  Operands in = RandomOperands(p, /*seed=*/5);
+  in.mask = std::vector<float>{0.0f};
+  Results got;
+  ASSERT_NO_FATAL_FAILURE(Launch(p, in, /*in_place=*/true, &got));
+  ASSERT_EQ(got.state, in.state);
+  ASSERT_EQ(got.out, std::vector<float>(got.out.size(), 0.0f));
+}
+
+template <typename T>
+CudaAllocation UploadRaw(const std::vector<T>& values) {
+  void* pointer = nullptr;
+  EXPECT_EQ(cudaMalloc(&pointer, values.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(pointer, values.data(), values.size() * sizeof(T),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  return CudaAllocation(pointer);
+}
+
+template <typename T>
+std::vector<T> DownloadRaw(const void* pointer, size_t count) {
+  std::vector<T> values(count);
+  EXPECT_EQ(cudaMemcpy(values.data(), pointer, count * sizeof(T),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return values;
+}
+
+uint16_t FloatToBf16Bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0) {
+    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+  }
+  const uint32_t rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
+  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+float Bf16BitsToFloat(uint16_t bits) {
+  const uint32_t wide = static_cast<uint32_t>(bits) << 16;
+  float value = 0.0f;
+  std::memcpy(&value, &wide, sizeof(value));
+  return value;
+}
+
+void ExpectFloatBitsEqual(const std::vector<float>& got,
+                          const std::vector<float>& want, const char* what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  for (size_t i = 0; i < got.size(); ++i) {
+    uint32_t gb = 0;
+    uint32_t wb = 0;
+    std::memcpy(&gb, &got[i], sizeof(gb));
+    std::memcpy(&wb, &want[i], sizeof(wb));
+    ASSERT_EQ(gb, wb) << what << " index " << i << " got=" << got[i]
+                      << " want=" << want[i];
+  }
+}
+
+void ExpectU16BitsEqual(const std::vector<uint16_t>& got,
+                        const std::vector<uint16_t>& want, const char* what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  for (size_t i = 0; i < got.size(); ++i) {
+    ASSERT_EQ(got[i], want[i])
+        << what << " index " << i << " got=" << Bf16BitsToFloat(got[i])
+        << " want=" << Bf16BitsToFloat(want[i]);
+  }
+}
+
+struct FusedInputs {
+  std::vector<uint16_t> proj;
+  std::vector<float> conv_state;
+  std::vector<float> conv_weight;
+  std::vector<float> a_log;
+  std::vector<float> dt_bias;
+  std::vector<float> norm_weight;
+  std::vector<float> state;
+};
+
+FusedInputs RandomFusedInputs(const LiteRtNvidiaFusedGatedDeltaBlockParams& p,
+                              uint32_t seed) {
+  const auto& b = p.block;
+  const size_t keys = static_cast<size_t>(b.key_heads) * b.key_dim;
+  const size_t values = static_cast<size_t>(b.value_heads) * b.value_dim;
+  const size_t channels = 2 * keys + values;
+  FusedInputs in;
+  const auto proj_f32 =
+      Fill(static_cast<size_t>(b.tokens) * p.proj_stride, seed, -2.0f, 2.0f);
+  in.proj.resize(proj_f32.size());
+  for (size_t i = 0; i < proj_f32.size(); ++i) {
+    in.proj[i] = FloatToBf16Bits(proj_f32[i]);
+  }
+  in.conv_state =
+      Fill(static_cast<size_t>(p.taps - 1) * channels, seed + 1, -1.0f, 1.0f);
+  in.conv_weight =
+      Fill(static_cast<size_t>(p.taps) * channels, seed + 2, -1.0f, 1.0f);
+  in.a_log = Fill(b.value_heads, seed + 3, -2.0f, 0.5f);
+  in.dt_bias = Fill(b.value_heads, seed + 4, -1.0f, 1.0f);
+  in.norm_weight = Fill(b.value_dim, seed + 5, 0.5f, 1.5f);
+  in.state = Fill(static_cast<size_t>(b.value_heads) * b.key_dim * b.value_dim,
+                  seed + 6, -0.5f, 0.5f);
+  return in;
+}
+
+void ExpectFusedImpl(const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp,
+                     const FusedInputs& in,
+                     const std::vector<uint16_t>& conv_proj,
+                     const std::vector<uint16_t>& zba_proj,
+                     std::optional<int32_t> valid_len,
+                     std::optional<std::vector<float>> mask, bool in_place,
+                     bool use_split_api) {
+  const auto& b = sp.block;
+  SCOPED_TRACE(::testing::Message()
+               << "tokens=" << b.tokens << " kh=" << b.key_heads
+               << " vh=" << b.value_heads << " dk=" << b.key_dim
+               << " dv=" << b.value_dim << " taps=" << sp.taps
+               << " silu=" << sp.silu << " cl=" << sp.channels_last
+               << " sig=" << b.sigmoid_gate << " split=" << use_split_api
+               << " conv_stride=" << sp.conv_stride << " conv_off="
+               << sp.conv_offset << " zba_stride=" << sp.zba_stride
+               << " zba_off=" << sp.zba_offset
+               << " valid_len=" << (valid_len.has_value() ? *valid_len : -1)
+               << " masked=" << mask.has_value() << " in_place=" << in_place);
+  ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
+
+  const size_t keys = static_cast<size_t>(b.key_heads) * b.key_dim;
+  const size_t values = static_cast<size_t>(b.value_heads) * b.value_dim;
+  const size_t channels = 2 * keys + values;
+  const size_t zba_cols = values + 2 * static_cast<size_t>(b.value_heads);
+
+  // 1. Run fused kernel (single packed proj or split conv_proj + zba_proj).
+  const size_t fused_ws_bytes =
+      LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&sp);
+  ASSERT_GT(fused_ws_bytes, 0u);
+  void* fused_ws_raw = nullptr;
+  ASSERT_EQ(cudaMalloc(&fused_ws_raw, fused_ws_bytes), cudaSuccess);
+  const CudaAllocation d_fused_ws(fused_ws_raw);
+
+  auto d_conv_proj = UploadRaw(conv_proj);
+  CudaAllocation d_zba_proj =
+      use_split_api ? UploadRaw(zba_proj) : CudaAllocation();
+  auto d_conv_state = Upload(in.conv_state);
+  auto d_conv_weight = Upload(in.conv_weight);
+  auto d_a_log = Upload(in.a_log);
+  auto d_dt_bias = Upload(in.dt_bias);
+  auto d_norm = Upload(in.norm_weight);
+  auto d_state = Upload(in.state);
+  CudaAllocation d_valid = valid_len.has_value()
+                               ? UploadRaw(std::vector<int32_t>{*valid_len})
+                               : nullptr;
+  CudaAllocation d_mask = mask.has_value() ? Upload(*mask) : nullptr;
+  auto d_out = UploadRaw(
+      std::vector<uint16_t>(static_cast<size_t>(b.tokens) * values, 0x3c00u));
+  CudaAllocation d_new_conv =
+      in_place ? CudaAllocation()
+               : Upload(std::vector<float>(in.conv_state.size(), 9.0f));
+  CudaAllocation d_new_state =
+      in_place ? CudaAllocation()
+               : Upload(std::vector<float>(in.state.size(), 9.0f));
+  float* fused_new_conv =
+      static_cast<float*>(in_place ? d_conv_state.get() : d_new_conv.get());
+  float* fused_new_state =
+      static_cast<float*>(in_place ? d_state.get() : d_new_state.get());
+
+  if (use_split_api) {
+    ASSERT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                  &sp, d_conv_proj.get(), d_zba_proj.get(),
+                  static_cast<const float*>(d_conv_state.get()),
+                  static_cast<const float*>(d_conv_weight.get()),
+                  static_cast<const float*>(d_a_log.get()),
+                  static_cast<const float*>(d_dt_bias.get()),
+                  static_cast<const float*>(d_norm.get()),
+                  static_cast<const float*>(d_state.get()),
+                  static_cast<const int32_t*>(d_valid.get()),
+                  static_cast<const float*>(d_mask.get()), d_out.get(),
+                  fused_new_conv, fused_new_state, fused_ws_raw, nullptr),
+              cudaSuccess);
+  } else {
+    LiteRtNvidiaFusedGatedDeltaBlockParams single = {
+        sp.block,       sp.taps,        sp.silu,      sp.channels_last,
+        sp.conv_stride, sp.conv_offset, sp.zba_offset};
+    ASSERT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlock(
+                  &single, d_conv_proj.get(),
+                  static_cast<const float*>(d_conv_state.get()),
+                  static_cast<const float*>(d_conv_weight.get()),
+                  static_cast<const float*>(d_a_log.get()),
+                  static_cast<const float*>(d_dt_bias.get()),
+                  static_cast<const float*>(d_norm.get()),
+                  static_cast<const float*>(d_state.get()),
+                  static_cast<const int32_t*>(d_valid.get()),
+                  static_cast<const float*>(d_mask.get()), d_out.get(),
+                  fused_new_conv, fused_new_state, fused_ws_raw, nullptr),
+              cudaSuccess);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const auto got_out = DownloadRaw<uint16_t>(
+      d_out.get(), static_cast<size_t>(b.tokens) * values);
+  const auto got_conv_state = Download(fused_new_conv, in.conv_state.size());
+  const auto got_state = Download(fused_new_state, in.state.size());
+
+  // 2. Run standalone chain: BF16->FP32 -> ShortConv -> RoundToBf16 ->
+  //    GatedDeltaBlock -> RoundToBf16.
+  std::vector<float> x_f32(static_cast<size_t>(b.tokens) * channels);
+  std::vector<float> zba_f32(static_cast<size_t>(b.tokens) * zba_cols);
+  for (int32_t t = 0; t < b.tokens; ++t) {
+    const size_t conv_row = static_cast<size_t>(t) * sp.conv_stride;
+    const size_t zba_row = static_cast<size_t>(t) * sp.zba_stride;
+    for (size_t c = 0; c < channels; ++c) {
+      x_f32[static_cast<size_t>(t) * channels + c] =
+          Bf16BitsToFloat(conv_proj[conv_row + sp.conv_offset + c]);
+    }
+    for (size_t c = 0; c < zba_cols; ++c) {
+      zba_f32[static_cast<size_t>(t) * zba_cols + c] =
+          Bf16BitsToFloat(zba_proj[zba_row + sp.zba_offset + c]);
+    }
+  }
+
+  const LiteRtNvidiaShortConvParams conv_p = {static_cast<int32_t>(channels),
+                                              b.tokens, sp.taps, sp.silu,
+                                              sp.channels_last};
+  ASSERT_TRUE(LiteRtNvidiaShortConvSupports(&conv_p));
+  auto d_x = Upload(x_f32);
+  auto d_chain_conv_state = Upload(in.conv_state);
+  auto d_chain_conv_out = Upload(
+      std::vector<float>(static_cast<size_t>(b.tokens) * channels, 0.0f));
+  ASSERT_EQ(LiteRtNvidiaLaunchShortConv(
+                &conv_p, static_cast<const float*>(d_x.get()),
+                static_cast<const float*>(d_chain_conv_state.get()),
+                static_cast<const float*>(d_conv_weight.get()),
+                static_cast<const int32_t*>(d_valid.get()),
+                static_cast<float*>(d_chain_conv_out.get()),
+                static_cast<float*>(d_chain_conv_state.get()), nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  auto chain_conv_out = Download(d_chain_conv_out.get(),
+                                 static_cast<size_t>(b.tokens) * channels);
+  const auto want_conv_state =
+      Download(d_chain_conv_state.get(), in.conv_state.size());
+  for (float& v : chain_conv_out) {
+    v = Bf16BitsToFloat(FloatToBf16Bits(v));
+  }
+
+  Operands block_in;
+  block_in.conv_out = std::move(chain_conv_out);
+  block_in.zba = std::move(zba_f32);
+  block_in.a_log = in.a_log;
+  block_in.dt_bias = in.dt_bias;
+  block_in.norm_weight = in.norm_weight;
+  block_in.state = in.state;
+  block_in.mask = std::move(mask);
+  Results chain_results;
+  ASSERT_NO_FATAL_FAILURE(
+      Launch(b, block_in, /*in_place=*/true, &chain_results));
+
+  std::vector<uint16_t> want_out(chain_results.out.size());
+  for (size_t i = 0; i < chain_results.out.size(); ++i) {
+    want_out[i] = FloatToBf16Bits(chain_results.out[i]);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectU16BitsEqual(got_out, want_out, "fused_out_bf16"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFloatBitsEqual(got_conv_state, want_conv_state,
+                                               "fused_conv_state"));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectFloatBitsEqual(got_state, chain_results.state, "fused_state"));
+}
+
+void ExpectFusedMatchesChain(const LiteRtNvidiaFusedGatedDeltaBlockParams& p,
+                             const FusedInputs& in,
+                             std::optional<int32_t> valid_len,
+                             std::optional<std::vector<float>> mask,
+                             bool in_place) {
+  const LiteRtNvidiaFusedGatedDeltaBlockSplitParams sp = {
+      p.block,       p.taps,        p.silu,        p.channels_last,
+      p.proj_stride, p.conv_offset, p.proj_stride, p.zba_offset};
+  ExpectFusedImpl(sp, in, in.proj, in.proj, std::move(valid_len),
+                  std::move(mask), in_place, /*use_split_api=*/false);
+}
+
+LiteRtNvidiaFusedGatedDeltaBlockParams MakeFusedParams(
+    int32_t tokens, int32_t kh, int32_t vh, int32_t dk, int32_t dv,
+    int32_t taps, int32_t silu, int32_t channels_last, int32_t sigmoid_gate,
+    int32_t conv_offset, int32_t zba_offset, int32_t extra_tail = 0) {
+  const int32_t channels = 2 * kh * dk + vh * dv;
+  const int32_t zba = vh * (dv + 2);
+  const int32_t stride =
+      std::max(conv_offset + channels, zba_offset + zba) + extra_tail;
+  return {{tokens, kh, vh, dk, dv, kEps, kEps, sigmoid_gate},
+          taps,
+          silu,
+          channels_last,
+          stride,
+          conv_offset,
+          zba_offset};
+}
+
+TEST(FusedGatedDeltaBlockTest, DecodeMatchesStandaloneChainBitForBit) {
+  // Published-style dimensions (key_dim=128, value_dim=128, taps=4) and
+  // key_dim=256 (two elements per thread with in-place conv state update) plus
+  // value_dim=160 (> block thread count) and taps=2/10.
+  {
+    const auto p = MakeFusedParams(/*tokens=*/1, /*kh=*/4, /*vh=*/8, /*dk=*/128,
+                                   /*dv=*/128, /*taps=*/4, /*silu=*/1,
+                                   /*channels_last=*/1, /*sigmoid_gate=*/0,
+                                   /*conv_offset=*/0,
+                                   /*zba_offset=*/2 * 4 * 128 + 8 * 128);
+    const auto in = RandomFusedInputs(p, 101);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, false);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
+    // Independent valid_len vs mask combinations: valid_len governs conv_state
+    // only, mask governs gated_delta_block only.
+    ExpectFusedMatchesChain(p, in, 0, std::vector<float>{1.0f}, true);
+    ExpectFusedMatchesChain(p, in, 1, std::vector<float>{0.0f}, true);
+    ExpectFusedMatchesChain(p, in, 0, std::vector<float>{0.0f}, false);
+    ExpectFusedMatchesChain(p, in, 1, std::vector<float>{1.0f}, true);
+    ExpectFusedMatchesChain(p, in, 0, std::nullopt, true);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::vector<float>{0.0f},
+                            true);
+  }
+  // key_dim=256 with in-place conv_state update and channels_last=0, silu=0,
+  // sigmoid_gate=1, reversed zba_offset < conv_offset and trailing stride pad.
+  {
+    const auto p = MakeFusedParams(/*tokens=*/1, /*kh=*/1, /*vh=*/2, /*dk=*/256,
+                                   /*dv=*/160, /*taps=*/10, /*silu=*/0,
+                                   /*channels_last=*/0, /*sigmoid_gate=*/1,
+                                   /*conv_offset=*/400, /*zba_offset=*/32,
+                                   /*extra_tail=*/64);
+    const auto in = RandomFusedInputs(p, 202);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
+    ExpectFusedMatchesChain(p, in, 1, std::vector<float>{1.0f}, false);
+  }
+  // Minimal taps=2, key_dim=64, value_dim=32.
+  {
+    const auto p = MakeFusedParams(/*tokens=*/1, /*kh=*/2, /*vh=*/4, /*dk=*/64,
+                                   /*dv=*/32, /*taps=*/2, /*silu=*/1,
+                                   /*channels_last=*/1, /*sigmoid_gate=*/1,
+                                   /*conv_offset=*/64, /*zba_offset=*/500,
+                                   /*extra_tail=*/32);
+    const auto in = RandomFusedInputs(p, 303);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
+  }
+}
+
+TEST(FusedGatedDeltaBlockTest, PrefillMatchesStandaloneChainBitForBit) {
+  // tokens < taps - 1 (tokens=2, taps=10) exercises history carry-over in
+  // FusedConvStateKernel; tokens=64 and tokens=1024 exercise long prefill
+  // chunks, multi-block valid-length scans, holes, and zero-valid chunks.
+  {
+    const auto p =
+        MakeFusedParams(/*tokens=*/2, /*kh=*/2, /*vh=*/4, /*dk=*/256,
+                        /*dv=*/64, /*taps=*/10, /*silu=*/1,
+                        /*channels_last=*/1, /*sigmoid_gate=*/0,
+                        /*conv_offset=*/48,
+                        /*zba_offset=*/48 + 2 * 2 * 256 + 4 * 64 + 16,
+                        /*extra_tail=*/24);
+    const auto in = RandomFusedInputs(p, 404);
+    ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
+    ExpectFusedMatchesChain(p, in, 1, RightPadded(2, 1), false);
+    ExpectFusedMatchesChain(p, in, 0, RightPadded(2, 0), true);
+  }
+  {
+    const auto p =
+        MakeFusedParams(/*tokens=*/64, /*kh=*/2, /*vh=*/6, /*dk=*/128,
+                        /*dv=*/160, /*taps=*/4, /*silu=*/1,
+                        /*channels_last=*/1, /*sigmoid_gate=*/1,
+                        /*conv_offset=*/1024, /*zba_offset=*/16,
+                        /*extra_tail=*/40);
+    const auto in = RandomFusedInputs(p, 505);
+    ExpectFusedMatchesChain(p, in, 29, RightPadded(64, 29), true);
+    ExpectFusedMatchesChain(p, in, 0, RightPadded(64, 0), true);
+    std::vector<float> holed = RightPadded(64, 41);
+    for (int t : {0, 3, 17, 18, 35}) holed[t] = 0.0f;
+    ExpectFusedMatchesChain(p, in, 41, holed, false);
+  }
+  {
+    const auto p = MakeFusedParams(/*tokens=*/1024, /*kh=*/1, /*vh=*/2,
+                                   /*dk=*/64, /*dv=*/32, /*taps=*/4, /*silu=*/0,
+                                   /*channels_last=*/0, /*sigmoid_gate=*/0,
+                                   /*conv_offset=*/0,
+                                   /*zba_offset=*/2 * 64 + 2 * 32);
+    const auto in = RandomFusedInputs(p, 606);
+    ExpectFusedMatchesChain(p, in, 713, RightPadded(1024, 713), true);
+  }
+}
+
+TEST(FusedGatedDeltaBlockTest, HalfwayBf16ValuesMatchRoundToNearestEven) {
+  const auto p = MakeFusedParams(/*tokens=*/1, /*kh=*/2, /*vh=*/4, /*dk=*/64,
+                                 /*dv=*/32, /*taps=*/4, /*silu=*/0,
+                                 /*channels_last=*/1, /*sigmoid_gate=*/0,
+                                 /*conv_offset=*/0,
+                                 /*zba_offset=*/2 * 2 * 64 + 4 * 32);
+  FusedInputs in = RandomFusedInputs(p, 707);
+  const size_t channels = 2 * 2 * 64 + 4 * 32;
+  // Pass conv_state[0] straight through as conv_out (tap 0 = 1, others = 0,
+  // silu = 0) with exact FP32-to-BF16 halfway patterns (low 16 bits = 0x8000)
+  // across even/odd BF16 LSBs, both signs, and tiny/normal/large magnitudes.
+  std::fill(in.conv_weight.begin(), in.conv_weight.end(), 0.0f);
+  std::fill(in.conv_weight.begin(), in.conv_weight.begin() + channels, 1.0f);
+  constexpr uint32_t kHalfwayPatterns[] = {
+      0x3f808000u, 0x3f818000u, 0xbf808000u, 0xbf818000u,
+      0x3fc28000u, 0x3fc38000u, 0xbfc28000u, 0xbfc38000u,
+      0x2b808000u, 0x2b818000u, 0xab808000u, 0xab818000u,
+      0x4e808000u, 0x4e818000u, 0xce808000u, 0xce818000u,
+  };
+  for (size_t c = 0; c < channels; ++c) {
+    const uint32_t bits =
+        kHalfwayPatterns[c % (sizeof(kHalfwayPatterns) / sizeof(uint32_t))];
+    std::memcpy(&in.conv_state[c], &bits, sizeof(bits));
+  }
+  for (size_t d = 0; d < in.norm_weight.size(); ++d) {
+    const uint32_t bits = (d % 2 == 0) ? 0x3f808000u : 0x3f818000u;
+    std::memcpy(&in.norm_weight[d], &bits, sizeof(bits));
+  }
+  ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
+}
+
+LiteRtNvidiaFusedGatedDeltaBlockSplitParams MakeSplitParams(
+    int32_t tokens, int32_t kh, int32_t vh, int32_t dk, int32_t dv,
+    int32_t taps, int32_t silu, int32_t channels_last, int32_t sigmoid_gate,
+    int32_t conv_offset, int32_t conv_tail, int32_t zba_offset,
+    int32_t zba_tail) {
+  const int32_t channels = 2 * kh * dk + vh * dv;
+  const int32_t zba = vh * (dv + 2);
+  return {{tokens, kh, vh, dk, dv, kEps, kEps, sigmoid_gate},
+          taps,
+          silu,
+          channels_last,
+          conv_offset + channels + conv_tail,
+          conv_offset,
+          zba_offset + zba + zba_tail,
+          zba_offset};
+}
+
+std::vector<uint16_t> RandomBf16(size_t count, uint32_t seed) {
+  const auto vals = Fill(count, seed, -2.0f, 2.0f);
+  std::vector<uint16_t> out(count);
+  for (size_t i = 0; i < count; ++i) out[i] = FloatToBf16Bits(vals[i]);
+  return out;
+}
+
+FusedInputs RandomNonProjInputs(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp, uint32_t seed) {
+  const LiteRtNvidiaFusedGatedDeltaBlockParams packed = {
+      sp.block, sp.taps, sp.silu, sp.channels_last, 0, 0, 0};
+  return RandomFusedInputs(packed, seed);
+}
+
+void ExpectSplitFusedMatchesChain(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp,
+    const FusedInputs& in, const std::vector<uint16_t>& conv_proj,
+    const std::vector<uint16_t>& zba_proj, std::optional<int32_t> valid_len,
+    std::optional<std::vector<float>> mask, bool in_place) {
+  ExpectFusedImpl(sp, in, conv_proj, zba_proj, std::move(valid_len),
+                  std::move(mask), in_place, /*use_split_api=*/true);
+}
+
+TEST(FusedGatedDeltaBlockTest,
+     SplitProjDecodeAndPrefillMatchStandaloneChainBitForBit) {
+  // Decode (tokens=1): tight split buffers matching LowerFusedGatedDeltaBlock
+  // and padded split buffers with independent conv/zba strides and offsets.
+  for (const bool padded : {false, true}) {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/1, /*kh=*/4, /*vh=*/8, /*dk=*/128, /*dv=*/128, /*taps=*/4,
+        /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
+        /*conv_offset=*/padded ? 32 : 0, /*conv_tail=*/padded ? 48 : 0,
+        /*zba_offset=*/padded ? 17 : 0, /*zba_tail=*/padded ? 29 : 0);
+    const auto in = RandomNonProjInputs(sp, padded ? 801 : 811);
+    const auto conv_proj = RandomBf16(sp.conv_stride, padded ? 802 : 812);
+    const auto zba_proj = RandomBf16(sp.zba_stride, padded ? 803 : 813);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, false);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 0,
+                                 std::vector<float>{1.0f}, true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 1,
+                                 std::vector<float>{0.0f}, true);
+  }
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/1, /*kh=*/1, /*vh=*/2, /*dk=*/256, /*dv=*/160, /*taps=*/10,
+        /*silu=*/0, /*channels_last=*/0, /*sigmoid_gate=*/1,
+        /*conv_offset=*/96, /*conv_tail=*/16, /*zba_offset=*/8,
+        /*zba_tail=*/40);
+    const auto in = RandomNonProjInputs(sp, 821);
+    const auto conv_proj = RandomBf16(sp.conv_stride, 822);
+    const auto zba_proj = RandomBf16(sp.zba_stride, 823);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 1,
+                                 std::vector<float>{1.0f}, false);
+  }
+  // Prefill: tokens < taps - 1, multi-block holed mask, and 1024-token chunk.
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/2, /*kh=*/2, /*vh=*/4, /*dk=*/256, /*dv=*/64, /*taps=*/10,
+        /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
+        /*conv_offset=*/16, /*conv_tail=*/8, /*zba_offset=*/24,
+        /*zba_tail=*/12);
+    const auto in = RandomNonProjInputs(sp, 831);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 832);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 833);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 1,
+                                 RightPadded(2, 1), false);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 0,
+                                 RightPadded(2, 0), true);
+  }
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/64, /*kh=*/2, /*vh=*/6, /*dk=*/128, /*dv=*/160, /*taps=*/4,
+        /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/1,
+        /*conv_offset=*/64, /*conv_tail=*/20, /*zba_offset=*/12,
+        /*zba_tail=*/36);
+    const auto in = RandomNonProjInputs(sp, 841);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 842);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 843);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 29,
+                                 RightPadded(64, 29), true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 0,
+                                 RightPadded(64, 0), true);
+    std::vector<float> holed = RightPadded(64, 41);
+    for (int t : {0, 3, 17, 18, 35}) holed[t] = 0.0f;
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 41, holed, false);
+  }
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/1024, /*kh=*/1, /*vh=*/2, /*dk=*/64, /*dv=*/32, /*taps=*/4,
+        /*silu=*/0, /*channels_last=*/0, /*sigmoid_gate=*/0,
+        /*conv_offset=*/0, /*conv_tail=*/0, /*zba_offset=*/0,
+        /*zba_tail=*/0);
+    const auto in = RandomNonProjInputs(sp, 851);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 852);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 853);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 713,
+                                 RightPadded(1024, 713), true);
+  }
+}
+
+TEST(GatedDeltaBlockTest, ChunkedPrefillBlockShapesAndMasks) {
+  for (int value_dim : {32, 96, 128}) {
+    RunBlock({16, 2, 4, 128, value_dim, kEps, kEps, 1}, std::nullopt,
+             /*in_place=*/true);
+    RunBlock({17, 2, 4, 128, value_dim, kEps, kEps, 0}, RightPadded(17, 16),
+             /*in_place=*/false);
+  }
+  RunBlock({64, 4, 8, 128, 128, kEps, kEps, 1}, RightPadded(64, 49),
+           /*in_place=*/true);
+  RunBlock({64, 4, 8, 128, 128, kEps, kEps, 1}, RightPadded(64, 0),
+           /*in_place=*/false);
+  std::vector<float> holed = RightPadded(48, 35);
+  for (int t : {0, 15, 16, 31}) holed[t] = 0.0f;
+  RunBlock({48, 2, 4, 128, 128, kEps, kEps, 1}, holed, /*in_place=*/true);
+}
+
+}  // namespace

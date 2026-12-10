@@ -166,6 +166,7 @@ inline LiteRtStatus InitQnnOptions(
   qnn_options.SetGraphPriority(
       static_cast<::qnn::GraphPriority>(qualcomm_options.GetGraphPriority()));
   qnn_options.SetDumpTensorIds(qualcomm_options.GetDumpTensorIds());
+  qnn_options.SetTensorDumpDir(qualcomm_options.GetTensorDumpDir());
   qnn_options.SetSaverOutputDir(qualcomm_options.GetSaverOutputDir());
   qnn_options.SetGraphIOTensorMemType(static_cast<::qnn::GraphIOTensorMemType>(
       qualcomm_options.GetGraphIOTensorMemType()));
@@ -184,6 +185,7 @@ inline LiteRtStatus InitQnnOptions(
   qnn_options.SetLpaiCoreAffinityType(static_cast<::qnn::LpaiCoreAffinityType>(
       qualcomm_options.GetLpaiCoreAffinityType()));
   qnn_options.SetLpaiCoreSelection(qualcomm_options.GetLpaiCoreSelection());
+  qnn_options.SetLpaiPrepareConfig(qualcomm_options.GetLpaiPrepareConfig());
   qnn_options.SetQnnLibDir(qualcomm_options.GetQnnLibDir());
   qnn_options.SetDspSkelDir(qualcomm_options.GetDspSkelDir());
 
@@ -197,7 +199,10 @@ namespace qnn {
 // Struct used as the JIT Handle, passing necessary context and tensor
 // metadata from the compiler plugin to the runtime dispatcher.
 struct QnnJitGraph {
-  Qnn_ContextHandle_t context_handle;
+  // Borrowed from the compiled result, which outlives JIT execution.
+  Qnn_ContextHandle_t context_handle = nullptr;
+  Qnn_ProfileHandle_t profile_handle = nullptr;
+
   std::string graph_name;
   std::vector<::qnn::TensorWrapper> inputs;
   std::vector<::qnn::TensorWrapper> outputs;

@@ -16,9 +16,11 @@ limitations under the License.
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,11 +31,16 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
@@ -46,6 +53,7 @@ limitations under the License.
 #include "tensor/datatypes.h"
 #include "tensor/internal/compile.h"
 #include "tensor/internal/graph.h"
+#include "tensor/internal/type_id.h"
 #include "tensor/runners/ml_drift/ml_drift_cl_model_runner.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
@@ -882,7 +890,8 @@ FcGraph MakeFcGraph() {
   return g;
 }
 
-absl::StatusOr<std::vector<float>> ComputeFcOutput(Runner& runner) {
+template <typename RunnerT>
+absl::StatusOr<std::vector<float>> ComputeFcOutput(RunnerT& runner) {
   std::vector<float> x_data(FcGraph::kTokens * FcGraph::kIn);
   for (int i = 0; i < x_data.size(); ++i) {
     x_data[i] = 0.5f * static_cast<float>(i % 7 - 3);
@@ -1002,6 +1011,277 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(std::get<0>(info.param) ? "ZeroCopy" : "Copy") +
              (std::get<1>(info.param) ? "Misaligned" : "Aligned");
     });
+
+// Per-channel INT4 weights `name` of shape `[rows, cols]` with deterministic
+// values in [-5, 5] and scales `scale * (row + 1)`.
+TensorMLD MakeInt4Weights(const std::string& name, int rows, int cols, int seed,
+                          float scale) {
+  std::shared_ptr<OwningCpuBuffer> buffer =
+      OwningCpuBuffer::Allocate<Type::kI4>(rows * cols);
+  absl::Span<int4_t> packed = buffer->Span<int4_t>();
+  for (int i = 0; i < (rows * cols) / 2; ++i) {
+    packed[i].a = ((i + seed) % 11) - 5;
+    packed[i].b = ((i * 3 + seed + 2) % 11) - 5;
+  }
+  std::vector<float> scales(rows);
+  for (int r = 0; r < rows; ++r) {
+    scales[r] = scale * static_cast<float>(r + 1);
+  }
+  return TensorMLD(
+      {.name = name,
+       .type = Type::kI4,
+       .shape = {rows, cols},
+       .buffer = std::move(buffer),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::move(scales), std::vector<int64_t>(rows, 0),
+           /*quantized_dimension=*/0)});
+}
+
+// `logits = FullyConnected(EmbeddingLookup(ids, tied), tied)` with INT4 weights
+// "tied" shared by the embedding and the fully connected op (which adds
+// "tied.sum_i").
+struct TiedInt4Graph {
+  static constexpr int kTokens = 2;
+  static constexpr int kVocab = 8;
+  static constexpr int kDim = 32;
+  TensorMLD ids;
+  TensorMLD logits;
+};
+
+TiedInt4Graph MakeTiedInt4Graph() {
+  TiedInt4Graph g;
+  g.ids = TensorMLD({.name = "ids",
+                     .type = Type::kI32,
+                     .shape = {1, TiedInt4Graph::kTokens}});
+  const TensorMLD tied =
+      MakeInt4Weights("tied", TiedInt4Graph::kVocab, TiedInt4Graph::kDim,
+                      /*seed=*/0, /*scale=*/0.01f);
+  g.logits = FullyConnected(EmbeddingLookup(g.ids, tied), tied);
+  g.logits.SetName("logits");
+  return g;
+}
+
+absl::StatusOr<std::vector<float>> ComputeTiedInt4Logits(Runner& runner) {
+  TensorMLD fed({.name = "ids",
+                 .type = Type::kI32,
+                 .shape = {1, TiedInt4Graph::kTokens},
+                 .buffer = std::vector<int32_t>{1, 6}});
+  LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput("ids", fed));
+  LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+  return runner.GetFloatOutput("logits");
+}
+
+// Moves the packed bytes in `packed` to `shared_weights.host_data`, like a
+// weight cache mapped before `BuildModel()`.
+void AddPackedHostData(
+    absl::flat_hash_map<std::string, std::vector<uint8_t>>& packed,
+    Runner::SharedWeightsCache& shared_weights) {
+  for (auto& [name, bytes] : packed) {
+    auto memory = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+    shared_weights.host_data.emplace(
+        name, Runner::SharedWeightsCache::HostData{
+                  .data = absl::MakeConstSpan(*memory), .owner = memory});
+  }
+  packed.clear();
+}
+
+// When `on_pack` takes the packed weights, `Prepare()` streams the INT4 weights
+// (including the tied "tied.sum_i") to it and drops their bytes from
+// `descriptors`; built from those bytes as `host_data`, the model computes the
+// same logits.
+TEST(CompiledMlDriftModelRunnerTest, OnPackStreamsTiedInt4WeightsAndSumI) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache reference_weights;
+  TiedInt4Graph g1 = MakeTiedInt4Graph();
+  Runner reference({g1.ids}, {g1.logits}, ml_drift::CalculationsPrecision::kF32,
+                   &env, &reference_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(reference.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  ComputeTiedInt4Logits(reference));
+
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::vector<uint8_t>> packed;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    const absl::Span<const uint8_t> data = desc.GetData();
+    packed.insert_or_assign(name,
+                            std::vector<uint8_t>(data.begin(), data.end()));
+    return true;
+  };
+  TiedInt4Graph g2 = MakeTiedInt4Graph();
+  Runner runner({g2.ids}, {g2.logits}, ml_drift::CalculationsPrecision::kF32,
+                &env, &shared_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (const std::string name : {"tied", "tied.sum_i"}) {
+    ASSERT_TRUE(packed.contains(name)) << name;
+    EXPECT_FALSE(packed.at(name).empty()) << name;
+    ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+    EXPECT_TRUE(shared_weights.descriptors.at(name).GetData().empty()) << name;
+  }
+  AddPackedHostData(packed, shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  ComputeTiedInt4Logits(runner));
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-5f), expected));
+}
+
+// When `on_pack` doesn't take the packed weights, `descriptors` keeps them.
+TEST(CompiledMlDriftModelRunnerTest, OnPackReturningFalseKeepsDescriptorData) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, size_t> packed_sizes;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    packed_sizes[name] = desc.GetData().size();
+    return false;
+  };
+  TiedInt4Graph g = MakeTiedInt4Graph();
+  Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                &env, &shared_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (const std::string name : {"tied", "tied.sum_i"}) {
+    ASSERT_TRUE(packed_sizes.contains(name)) << name;
+    ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+    EXPECT_EQ(shared_weights.descriptors.at(name).GetData().size(),
+              packed_sizes.at(name))
+        << name;
+  }
+  EXPECT_THAT(runner.BuildModel(), IsOk());
+}
+
+// `on_pack_move` takes precedence over `on_pack`, drops descriptor bytes when
+// returning true, and preserves descriptor bytes when returning false.
+TEST(CompiledMlDriftModelRunnerTest, OnPackMovePrecedenceAndReturnPaths) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+
+  // 1. Returning true: `on_pack_move` runs instead of `on_pack`, takes the
+  // bytes, and leaves `descriptors` dataless.
+  {
+    Runner::SharedWeightsCache shared_weights;
+    int on_pack_calls = 0;
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> moved;
+    shared_weights.on_pack = [&](const std::string&,
+                                 const ml_drift::TensorDescriptor&) {
+      ++on_pack_calls;
+      return true;
+    };
+    shared_weights.on_pack_move = [&](const std::string& name,
+                                      ml_drift::TensorDescriptor& desc) {
+      EXPECT_FALSE(desc.GetData().empty()) << name;
+      moved.insert_or_assign(name, std::move(desc));
+      return true;
+    };
+    TiedInt4Graph g = MakeTiedInt4Graph();
+    Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                  &env, &shared_weights, /*allow_8bit_convs=*/true);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_EQ(on_pack_calls, 0);
+    for (const std::string name : {"tied", "tied.sum_i"}) {
+      ASSERT_TRUE(moved.contains(name)) << name;
+      EXPECT_FALSE(moved.at(name).GetData().empty()) << name;
+      ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+      EXPECT_TRUE(shared_weights.descriptors.at(name).GetData().empty())
+          << name;
+    }
+  }
+
+  // 2. Returning false: `on_pack_move` still preempts `on_pack`, and
+  // `descriptors` preserves the packed bytes.
+  {
+    Runner::SharedWeightsCache shared_weights;
+    int on_pack_calls = 0;
+    absl::flat_hash_map<std::string, size_t> seen_sizes;
+    shared_weights.on_pack = [&](const std::string&,
+                                 const ml_drift::TensorDescriptor&) {
+      ++on_pack_calls;
+      return true;
+    };
+    shared_weights.on_pack_move = [&](const std::string& name,
+                                      ml_drift::TensorDescriptor& desc) {
+      seen_sizes[name] = desc.GetData().size();
+      return false;
+    };
+    TiedInt4Graph g = MakeTiedInt4Graph();
+    Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                  &env, &shared_weights, /*allow_8bit_convs=*/true);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_EQ(on_pack_calls, 0);
+    for (const std::string name : {"tied", "tied.sum_i"}) {
+      ASSERT_TRUE(seen_sizes.contains(name)) << name;
+      ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+      EXPECT_EQ(shared_weights.descriptors.at(name).GetData().size(),
+                seen_sizes.at(name))
+          << name;
+    }
+    EXPECT_THAT(runner.BuildModel(), IsOk());
+  }
+}
+
+// `StreamPrepareInt4Weights` packs more INT4 weights than fit in one streaming
+// batch (8 tensors) over several batches, with the same output.
+TEST(CompiledMlDriftModelRunnerTest, OnPackStreamsInt4WeightsInSeveralBatches) {
+  constexpr int kLayers = 9;
+  constexpr int kDim = 32;
+  constexpr int kTokens = 2;
+  auto make_graph = [] {
+    TensorMLD x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kTokens, kDim}});
+    TensorMLD y = x;
+    for (int l = 0; l < kLayers; ++l) {
+      y = FullyConnected(y, MakeInt4Weights(absl::StrCat("w", l), kDim, kDim,
+                                            /*seed=*/l, /*scale=*/0.02f));
+    }
+    y.SetName("y");
+    return std::pair<TensorMLD, TensorMLD>(x, y);
+  };
+  auto compute = [](Runner& runner) -> absl::StatusOr<std::vector<float>> {
+    std::vector<float> x_data(kTokens * kDim);
+    for (int i = 0; i < x_data.size(); ++i) {
+      x_data[i] = 0.25f * static_cast<float>(i % 7 - 3);
+    }
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {1, kTokens, kDim},
+                   .buffer = x_data});
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput("x", fed));
+    LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+    return runner.GetFloatOutput("y");
+  };
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache reference_weights;
+  auto [x1, y1] = make_graph();
+  Runner reference({x1}, {y1}, ml_drift::CalculationsPrecision::kF32, &env,
+                   &reference_weights);
+  ASSERT_THAT(reference.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  compute(reference));
+
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::vector<uint8_t>> packed;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    const absl::Span<const uint8_t> data = desc.GetData();
+    packed.insert_or_assign(name,
+                            std::vector<uint8_t>(data.begin(), data.end()));
+    return true;
+  };
+  auto [x2, y2] = make_graph();
+  Runner runner({x2}, {y2}, ml_drift::CalculationsPrecision::kF32, &env,
+                &shared_weights);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (int l = 0; l < kLayers; ++l) {
+    EXPECT_TRUE(packed.contains(absl::StrCat("w", l))) << l;
+  }
+  AddPackedHostData(packed, shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  compute(runner));
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-4f), expected));
+}
 
 // After `BuildModel()` frees the model builder, the metadata queries use what
 // `CaptureCompiledHandlesAndReleaseBuilder()` kept, and `BuildModel()` can't
@@ -1238,6 +1518,672 @@ TEST(CompiledMlDriftModelRunnerTest,
     EXPECT_THAT(buf_decode_logits,
                 testing::Pointwise(testing::FloatNear(1e-3f), expected_last));
   }
+}
+
+class SharedMaterializeCounter {
+ public:
+  void Increment() {
+    absl::MutexLock lock(mu_);
+    ++count_;
+  }
+
+  int value() const {
+    absl::MutexLock lock(mu_);
+    return count_;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  int count_ ABSL_GUARDED_BY(mu_) = 0;
+};
+
+// Mirrors `LazyConcatBuffer` + `BlockwiseQuantization::CreateLazy` where the
+// lazy `BlockwiseQuantization` holds only a `weak_ptr` to the lazy `Buffer` and
+// `ReleaseMaterializedData()` clears both the buffer and `bq`.
+class LazyFusedBlockwiseTestBuffer final : public Buffer {
+ public:
+  LazyFusedBlockwiseTestBuffer(std::shared_ptr<OwningCpuBuffer> payload,
+                               std::vector<float> scales,
+                               std::vector<float> float_zps,
+                               SharedMaterializeCounter* materialize_count)
+      : payload_(std::move(payload)),
+        scales_(std::move(scales)),
+        float_zps_(std::move(float_zps)),
+        materialize_count_(materialize_count) {}
+
+  static internal::TypeId TypeId() {
+    return internal::TypeId::Get<LazyFusedBlockwiseTestBuffer>();
+  }
+  internal::TypeId GetTypeId() const override { return TypeId(); }
+  bool IsA(internal::TypeId id) const override { return id == TypeId(); }
+  absl::StatusOr<size_t> ByteSize() const override { return payload_->size(); }
+
+  void BindQuantization(const std::shared_ptr<BlockwiseQuantization>& bq) {
+    absl::MutexLock lock(mu_);
+    weak_bq_ = bq;
+  }
+
+  void PopulateParams(std::vector<float>* out_scales,
+                      std::vector<float>* out_zps) {
+    {
+      absl::MutexLock lock(mu_);
+      if (!materialized_) {
+        materialized_ = true;
+        cached_ = payload_;
+        materialize_count_->Increment();
+      }
+    }
+    *out_scales = scales_;
+    *out_zps = float_zps_;
+  }
+
+  LockedBufferSpan<const std::byte> Lock() override {
+    std::shared_ptr<OwningCpuBuffer> locked_cached;
+    std::shared_ptr<BlockwiseQuantization> bq;
+    {
+      absl::MutexLock lock(mu_);
+      if (!materialized_) {
+        materialized_ = true;
+        cached_ = payload_;
+        materialize_count_->Increment();
+      }
+      locked_cached = cached_;
+      bq = weak_bq_.lock();
+    }
+    if (bq != nullptr) {
+      bq->SetMaterializedParams(scales_, float_zps_);
+    }
+    return locked_cached->Lock();
+  }
+
+  void ReleaseMaterializedData() override {
+    std::shared_ptr<BlockwiseQuantization> bq;
+    {
+      absl::MutexLock lock(mu_);
+      cached_.reset();
+      materialized_ = false;
+      bq = weak_bq_.lock();
+    }
+    if (bq != nullptr) {
+      bq->ReleaseMaterializedData();
+    }
+  }
+
+ private:
+  std::shared_ptr<OwningCpuBuffer> payload_;
+  std::vector<float> scales_;
+  std::vector<float> float_zps_;
+  SharedMaterializeCounter* materialize_count_ = nullptr;
+  absl::Mutex mu_;
+  std::shared_ptr<OwningCpuBuffer> cached_ ABSL_GUARDED_BY(mu_);
+  bool materialized_ ABSL_GUARDED_BY(mu_) = false;
+  std::weak_ptr<BlockwiseQuantization> weak_bq_ ABSL_GUARDED_BY(mu_);
+};
+
+TEST(CompiledMlDriftModelRunnerTest,
+     ReleasesLazyFusedBlockwiseHostBuffersOnlyAfterScaleLowering) {
+  constexpr int kPrefillLen = 2;
+  constexpr int kOut = 8;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 32;
+  constexpr int kBlocksPerRow = kIn / kBlockSize;
+  constexpr int kNumBlocks = kOut * kBlocksPerRow;
+
+  auto payload = OwningCpuBuffer::Allocate<Type::kI4>(kOut * kIn);
+  int4_t* packed = payload->Span<int4_t>().data();
+  std::vector<float> scales(kNumBlocks);
+  std::vector<float> float_zps(kNumBlocks);
+  std::vector<float> ref_weights(kOut * kIn);
+  for (int o = 0; o < kOut; ++o) {
+    for (int b = 0; b < kBlocksPerRow; ++b) {
+      const int blk = o * kBlocksPerRow + b;
+      scales[blk] = 0.0625f * static_cast<float>((blk % 4) + 1);
+      float_zps[blk] = (blk % 2 == 0) ? -1.5f : 1.0f;
+      for (int j = 0; j < kBlockSize; j += 2) {
+        const int idx = o * kIn + b * kBlockSize + j;
+        const int qa = ((idx * 3 + 1) % 15) - 7;
+        const int qb = ((idx * 5 + 2) % 15) - 7;
+        packed[idx / 2].a = static_cast<int8_t>(qa);
+        packed[idx / 2].b = static_cast<int8_t>(qb);
+        ref_weights[idx] =
+            scales[blk] * (static_cast<float>(qa) - float_zps[blk]);
+        ref_weights[idx + 1] =
+            scales[blk] * (static_cast<float>(qb) - float_zps[blk]);
+      }
+    }
+  }
+
+  SharedMaterializeCounter materialize_count;
+  auto make_lazy_fused_weight =
+      [&](std::shared_ptr<BlockwiseQuantization>* out_bq) {
+        auto lazy_buf = std::make_shared<LazyFusedBlockwiseTestBuffer>(
+            payload, scales, float_zps, &materialize_count);
+        std::weak_ptr<LazyFusedBlockwiseTestBuffer> weak_buf = lazy_buf;
+        auto lazy_bq = BlockwiseQuantization::CreateLazily(
+            kBlockSize, /*quantized_dimension=*/0, kNumBlocks,
+            [weak_buf]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+              BlockwiseQuantization::MaterializedBlockwiseParams params;
+              if (auto locked_buf = weak_buf.lock()) {
+                locked_buf->PopulateParams(&params.scales,
+                                           &params.float_zero_points);
+              }
+              return params;
+            },
+            BlockwiseQuantization::LazyOptions{
+                .zero_points =
+                    BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat,
+            });
+        lazy_buf->BindQuantization(lazy_bq);
+        if (out_bq != nullptr) *out_bq = lazy_bq;
+        return TensorMLD({.name = "attn_q.weight+attn_k.weight",
+                          .type = Type::kI4,
+                          .shape = {kOut, kIn},
+                          .buffer = std::move(lazy_buf),
+                          .quantization = std::move(lazy_bq)});
+      };
+
+  MlDriftClBackend::Environment shared_env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&shared_env), IsOk());
+  Runner::SharedWeightsCache shared_weights;
+  shared_weights.release_fused_host_buffers = true;
+
+  std::shared_ptr<BlockwiseQuantization> prefill_bq;
+  TensorMLD w_prefill = make_lazy_fused_weight(&prefill_bq);
+  TensorMLD x_prefill(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kPrefillLen, kIn}});
+  TensorMLD y_prefill = FullyConnected(x_prefill, w_prefill);
+  y_prefill.SetName("y");
+
+  Runner prefill_runner({x_prefill}, {y_prefill},
+                        ml_drift::CalculationsPrecision::kF32, &shared_env,
+                        &shared_weights);
+  ASSERT_THAT(prefill_runner.BuildModel(), IsOk());
+  EXPECT_EQ(materialize_count.value(), 1);
+  // After `Prepare()`/`BuildModel()`, both the `+` fused host buffer and the
+  // materialized blockwise scales must be released.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto& prefill_w_info,
+                                  graph::GetInfo(w_prefill.GetRaw()));
+  EXPECT_EQ(prefill_w_info.buffer, nullptr);
+  EXPECT_FALSE(prefill_bq->IsMaterialized());
+
+  // Second pass (`decode`) builds a fresh graph with the same fused weight name
+  // and must hit `shared_weights` with zero lazy materializations.
+  std::shared_ptr<BlockwiseQuantization> decode_bq;
+  TensorMLD w_decode = make_lazy_fused_weight(&decode_bq);
+  TensorMLD x_decode({.name = "x", .type = Type::kFP32, .shape = {1, 1, kIn}});
+  TensorMLD y_decode = FullyConnected(x_decode, w_decode);
+  y_decode.SetName("y");
+
+  Runner decode_runner({x_decode}, {y_decode},
+                       ml_drift::CalculationsPrecision::kF32, &shared_env,
+                       &shared_weights);
+  ASSERT_THAT(decode_runner.BuildModel(), IsOk());
+  EXPECT_EQ(materialize_count.value(), 1);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto& decode_w_info,
+                                  graph::GetInfo(w_decode.GetRaw()));
+  EXPECT_EQ(decode_w_info.buffer, nullptr);
+
+  std::vector<float> input(kPrefillLen * kIn);
+  for (int i = 0; i < static_cast<int>(input.size()); ++i) {
+    input[i] = 0.05f * static_cast<float>((i % 9) - 4);
+  }
+  std::vector<float> last_input(input.end() - kIn, input.end());
+
+  TensorMLD fed_prefill({.name = "x",
+                         .type = Type::kFP32,
+                         .shape = {1, kPrefillLen, kIn},
+                         .buffer = input});
+  ASSERT_THAT(prefill_runner.SetInput("x", fed_prefill), IsOk());
+  ASSERT_THAT(prefill_runner.Run(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> prefill_out,
+                                  prefill_runner.GetFloatOutput("y"));
+
+  TensorMLD fed_decode({.name = "x",
+                        .type = Type::kFP32,
+                        .shape = {1, 1, kIn},
+                        .buffer = last_input});
+  ASSERT_THAT(decode_runner.SetInput("x", fed_decode), IsOk());
+  ASSERT_THAT(decode_runner.Run(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> decode_out,
+                                  decode_runner.GetFloatOutput("y"));
+
+  std::vector<float> expected_last(kOut, 0.0f);
+  for (int o = 0; o < kOut; ++o) {
+    for (int i = 0; i < kIn; ++i) {
+      expected_last[o] += last_input[i] * ref_weights[o * kIn + i];
+    }
+  }
+  EXPECT_THAT(absl::MakeConstSpan(prefill_out).last(kOut),
+              testing::Pointwise(testing::FloatNear(1e-3f), expected_last));
+  EXPECT_THAT(decode_out,
+              testing::Pointwise(testing::FloatNear(1e-3f), expected_last));
+}
+
+// Verifies that `MlDriftClBackend::ConstTensorUploadBatch` produces exact
+// results across multi-tensor coalesced staging, multi-chunk uploads of a
+// tensor larger than the staging buffer, and async host-data writes for small
+// tensors (< 64 KiB).
+TEST(CompiledMlDriftModelRunnerTest,
+     BatchedStagingAndAsyncHostDataUploadMatchesReference) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+
+  constexpr int kTokens = 2;
+  constexpr int kDim = 256;
+  constexpr int kBigOut = 256;   // 256*256*4 = 256 KiB (>= 64 KiB staging).
+  constexpr int kSmallOut = 32;  // 32*256*4 = 32 KiB (< 64 KiB async path).
+
+  std::vector<float> w1_data(kBigOut * kDim);
+  std::vector<float> w2_data(kBigOut * kDim);
+  std::vector<float> w3_data(kSmallOut * kDim);
+  for (size_t i = 0; i < w1_data.size(); ++i) {
+    w1_data[i] =
+        0.01f * static_cast<float>(static_cast<int>((i * 7 + 3) % 19) - 9);
+    w2_data[i] =
+        0.01f * static_cast<float>(static_cast<int>((i * 11 + 5) % 17) - 8);
+  }
+  for (size_t i = 0; i < w3_data.size(); ++i) {
+    w3_data[i] =
+        0.02f * static_cast<float>(static_cast<int>((i * 5 + 1) % 13) - 6);
+  }
+
+  auto make_graph = [&]() {
+    TensorMLD x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kTokens, kDim}});
+    TensorMLD w1({.name = "fc1.weight",
+                  .type = Type::kFP32,
+                  .shape = {kBigOut, kDim},
+                  .buffer = w1_data});
+    TensorMLD w2({.name = "fc2.weight",
+                  .type = Type::kFP32,
+                  .shape = {kBigOut, kDim},
+                  .buffer = w2_data});
+    TensorMLD w3({.name = "fc3.weight",
+                  .type = Type::kFP32,
+                  .shape = {kSmallOut, kDim},
+                  .buffer = w3_data});
+    TensorMLD y = FullyConnected(FullyConnected(FullyConnected(x, w1), w2), w3);
+    y.SetName("y");
+    return std::make_pair(x, y);
+  };
+
+  std::vector<float> x_data(kTokens * kDim);
+  for (size_t i = 0; i < x_data.size(); ++i) {
+    x_data[i] = 0.1f * static_cast<float>(static_cast<int>(i % 11) - 5);
+  }
+  auto run_once = [&](Runner& runner) -> absl::StatusOr<std::vector<float>> {
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {1, kTokens, kDim},
+                   .buffer = x_data});
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput("x", fed));
+    LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+    return runner.GetFloatOutput("y");
+  };
+
+  // Reference build capturing packed weights for all three layers.
+  Runner::SharedWeightsCache ref_weights;
+  absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> packed;
+  ref_weights.on_upload = [&](const std::string& name,
+                              const ml_drift::TensorDescriptor& desc) {
+    packed.insert_or_assign(name, desc);
+  };
+  auto [ref_x, ref_y] = make_graph();
+  Runner ref_runner({ref_x}, {ref_y}, ml_drift::CalculationsPrecision::kF32,
+                    &env, &ref_weights);
+  ASSERT_THAT(ref_runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  run_once(ref_runner));
+  ASSERT_EQ(packed.size(), 3u);
+  ASSERT_TRUE(
+      absl::c_all_of(expected, [](float v) { return std::isfinite(v); }));
+
+  // Warm-cache host_data build (exercises batched staging + async upload).
+  Runner::SharedWeightsCache host_weights;
+  host_weights.zero_copy_host_data = false;
+  for (const auto& [name, desc] : packed) {
+    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.GetData().begin(),
+                                                        desc.GetData().end());
+    host_weights.descriptors.emplace(name, CopyDescriptorWithoutData(desc));
+    host_weights.host_data.emplace(
+        name, Runner::SharedWeightsCache::HostData{
+                  .data = absl::MakeConstSpan(*bytes), .owner = bytes});
+  }
+  auto [warm_x, warm_y] = make_graph();
+  Runner warm_runner({warm_x}, {warm_y}, ml_drift::CalculationsPrecision::kF32,
+                     &env, &host_weights);
+  ASSERT_THAT(warm_runner.BuildModel(), IsOk());
+  EXPECT_TRUE(host_weights.host_data.empty());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  run_once(warm_runner));
+  EXPECT_THAT(actual, testing::ElementsAreArray(expected));
+
+  // Directly verify multi-chunk staging (`StageBufferCopy` + `Flush` +
+  // `Finish`) when a single tensor exceeds the staging buffer capacity
+  // (64 KiB capacity for a 256 KiB tensor), independent of GPU vendor defaults.
+  const ml_drift::TensorDescriptor& big_desc = packed.at("fc1.weight");
+  ASSERT_GT(big_desc.GetMemorySizeInBytes(), 64u * 1024u);
+  MlDriftClBackend::Tensor chunked_tensor;
+  auto big_bytes = std::make_shared<std::vector<uint8_t>>(
+      big_desc.GetData().begin(), big_desc.GetData().end());
+  MlDriftClBackend::ConstTensorUploadBatch tiny_batch(
+      &env, /*staging_capacity_bytes=*/64 * 1024);
+  if (big_desc.GetStorageType() == ml_drift::TensorStorageType::kBuffer ||
+      big_desc.GetStorageType() == ml_drift::TensorStorageType::kImageBuffer) {
+    ASSERT_THAT(chunked_tensor.CreateFromDescriptor(
+                    CopyDescriptorWithoutData(big_desc), env.context()),
+                IsOk());
+    ASSERT_THAT(tiny_batch.StageBufferCopy(
+                    chunked_tensor.GetMemoryPtrForWriting(),
+                    absl::MakeConstSpan(big_bytes->data(),
+                                        big_desc.GetMemorySizeInBytes())),
+                IsOk());
+    // A null destination is rejected before anything is staged.
+    EXPECT_EQ(tiny_batch
+                  .StageBufferCopy(nullptr,
+                                   absl::MakeConstSpan(big_bytes->data(), 16))
+                  .code(),
+              absl::StatusCode::kInvalidArgument);
+    ASSERT_THAT(tiny_batch.Flush(), IsOk());
+  } else {
+    std::shared_ptr<const void> keep_alive;
+    ASSERT_THAT(MlDriftClBackend::CreateConstTensorFromHostData(
+                    &env, CopyDescriptorWithoutData(big_desc),
+                    absl::MakeConstSpan(*big_bytes), /*zero_copy=*/false,
+                    &chunked_tensor, &keep_alive, big_bytes, &tiny_batch),
+                IsOk());
+  }
+  EXPECT_EQ(tiny_batch
+                .WriteAsyncHostData(nullptr, absl::MakeConstSpan(*big_bytes),
+                                    big_bytes)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(tiny_batch
+                .WriteAsyncHostData(&chunked_tensor,
+                                    absl::MakeConstSpan(big_bytes->data(), 1),
+                                    big_bytes)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  ASSERT_THAT(tiny_batch.Finish(), IsOk());
+  ml_drift::TensorDescriptor readback;
+  ASSERT_THAT(
+      MlDriftClBackend::TensorToDescriptor(&chunked_tensor, &env, &readback),
+      IsOk());
+  EXPECT_THAT(
+      readback.GetData(),
+      testing::ElementsAreArray(absl::MakeConstSpan(*big_bytes)
+                                    .first(big_desc.GetMemorySizeInBytes())));
+}
+
+// Wraps `MlDriftClBackend` with an injectable `ConstTensorUploadBatch::Finish`
+// hook so tests can verify `BuildModel()` error recovery on upload failures.
+struct FailingUploadBatchBackend : public MlDriftClBackend {
+  class ConstTensorUploadBatch
+      : public MlDriftClBackend::ConstTensorUploadBatch {
+   public:
+    using MlDriftClBackend::ConstTensorUploadBatch::ConstTensorUploadBatch;
+
+    absl::Status Finish() {
+      LRT_TENSOR_RETURN_IF_ERROR(
+          MlDriftClBackend::ConstTensorUploadBatch::Finish());
+      return on_finish != nullptr ? (*on_finish)() : absl::OkStatus();
+    }
+  };
+
+  static absl::Status CreateConstTensorFromHostData(
+      Environment* env, const ml_drift::TensorDescriptor& desc,
+      absl::Span<const uint8_t> data, bool zero_copy, Tensor* tensor,
+      std::shared_ptr<const void>* keep_alive,
+      std::shared_ptr<const void> host_owner = nullptr,
+      ConstTensorUploadBatch* upload_batch = nullptr) {
+    return MlDriftClBackend::CreateConstTensorFromHostData(
+        env, desc, data, zero_copy, tensor, keep_alive, std::move(host_owner),
+        upload_batch);
+  }
+
+  static inline const std::function<absl::Status()>* on_finish = nullptr;
+};
+
+TEST(CompiledMlDriftModelRunnerTest,
+     KeepsHostDataAndSharedWeightsCleanWhenUploadBatchFinishFails) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+
+  // Reference build to capture packed "fc.weight" and expected output.
+  Runner::SharedWeightsCache ref_weights;
+  std::optional<ml_drift::TensorDescriptor> packed;
+  ref_weights.on_upload = [&](const std::string& name,
+                              const ml_drift::TensorDescriptor& desc) {
+    if (name == "fc.weight") packed = desc;
+  };
+  FcGraph ref_g = MakeFcGraph();
+  Runner ref_runner({ref_g.x}, {ref_g.y}, ml_drift::CalculationsPrecision::kF32,
+                    &env, &ref_weights);
+  ASSERT_THAT(ref_runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  ComputeFcOutput(ref_runner));
+  ASSERT_TRUE(packed.has_value());
+
+  using FailingRunner = CompiledMlDriftModelRunner<FailingUploadBatchBackend>;
+  FailingRunner::SharedWeightsCache shared_weights;
+  shared_weights.zero_copy_host_data = false;
+  auto bytes = std::make_shared<std::vector<uint8_t>>(
+      packed->GetData().begin(), packed->GetData().end());
+  shared_weights.descriptors.emplace("fc.weight",
+                                     CopyDescriptorWithoutData(*packed));
+  shared_weights.host_data.emplace(
+      "fc.weight", FailingRunner::SharedWeightsCache::HostData{
+                       .data = absl::MakeConstSpan(*bytes), .owner = bytes});
+
+  const std::function<absl::Status()> fail_finish = []() {
+    return absl::InternalError("injected upload batch Finish failure");
+  };
+  FailingUploadBatchBackend::on_finish = &fail_finish;
+  const absl::Cleanup clear_hook = []() {
+    FailingUploadBatchBackend::on_finish = nullptr;
+  };
+
+  // First build fails during `upload_batch.Finish()`: shared tensors must stay
+  // clean and `host_data` must remain intact for retry.
+  FcGraph g1 = MakeFcGraph();
+  FailingRunner failing_runner({g1.x}, {g1.y},
+                               ml_drift::CalculationsPrecision::kF32, &env,
+                               &shared_weights);
+  EXPECT_EQ(failing_runner.BuildModel().code(), absl::StatusCode::kInternal);
+  EXPECT_TRUE(shared_weights.tensors.empty());
+  EXPECT_TRUE(shared_weights.host_data.contains("fc.weight"));
+
+  // Clearing the failure allows a subsequent build to commit cleanly and match
+  // the reference output.
+  FailingUploadBatchBackend::on_finish = nullptr;
+  FcGraph g2 = MakeFcGraph();
+  FailingRunner retry_runner({g2.x}, {g2.y},
+                             ml_drift::CalculationsPrecision::kF32, &env,
+                             &shared_weights);
+  ASSERT_THAT(retry_runner.BuildModel(), IsOk());
+  EXPECT_TRUE(shared_weights.tensors.contains("fc.weight"));
+  EXPECT_TRUE(shared_weights.host_data.empty());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  ComputeFcOutput(retry_runner));
+  EXPECT_THAT(actual, testing::ElementsAreArray(expected));
+}
+
+class LazyBlockwiseFcTestBuffer final : public Buffer {
+ public:
+  LazyBlockwiseFcTestBuffer(std::vector<int4_t> data, std::vector<float> scales,
+                            std::vector<float> zps)
+      : data_(std::move(data)),
+        scales_(std::move(scales)),
+        zps_(std::move(zps)) {}
+
+  static internal::TypeId TypeId() {
+    return internal::TypeId::Get<LazyBlockwiseFcTestBuffer>();
+  }
+  internal::TypeId GetTypeId() const override { return TypeId(); }
+  bool IsA(internal::TypeId id) const override { return id == TypeId(); }
+  absl::StatusOr<size_t> ByteSize() const override { return data_.size(); }
+  bool IsMaterialized() const override {
+    return materialized_.load(std::memory_order_acquire);
+  }
+  LockedBufferSpan<const std::byte> Lock() override {
+    ++lock_calls_;
+    EnsureMaterialized();
+    return LockedBufferSpan<const std::byte>::Unowned(
+        reinterpret_cast<const std::byte*>(live_data_.data()),
+        live_data_.size());
+  }
+  void BindQuantization(const std::shared_ptr<BlockwiseQuantization>& bq) {
+    weak_bq_ = bq;
+  }
+  BlockwiseQuantization::MaterializedBlockwiseParams EnsureParams() {
+    EnsureMaterialized();
+    return {.scales = scales_, .float_zero_points = zps_};
+  }
+  void ReleaseMaterializedData() override {
+    ++release_calls_;
+    if (auto bq = weak_bq_.lock()) {
+      bq->ReleaseMaterializedData();
+    }
+    materialized_.store(false, std::memory_order_release);
+    live_data_.clear();
+  }
+
+  int lock_calls() const { return lock_calls_; }
+  int materialize_calls() const { return materialize_calls_; }
+  int release_calls() const { return release_calls_; }
+
+ private:
+  void EnsureMaterialized() const {
+    if (!materialized_.load(std::memory_order_acquire)) {
+      ++materialize_calls_;
+      live_data_ = data_;
+      materialized_.store(true, std::memory_order_release);
+      if (auto bq = weak_bq_.lock()) {
+        bq->SetMaterializedParams(scales_, zps_);
+      }
+    }
+  }
+
+  std::vector<int4_t> data_;
+  std::vector<float> scales_;
+  std::vector<float> zps_;
+  std::weak_ptr<BlockwiseQuantization> weak_bq_;
+  mutable std::atomic<bool> materialized_{false};
+  mutable std::vector<int4_t> live_data_;
+  mutable int lock_calls_ = 0;
+  mutable int materialize_calls_ = 0;
+  int release_calls_ = 0;
+};
+
+TEST(CompiledMlDriftModelRunnerTest,
+     StreamsLazyBlockwiseWeightsAndScalesThenReleasesHostPayloads) {
+  constexpr int kOut = 4;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 32;
+  constexpr int kBlocks = kOut * (kIn / kBlockSize);
+
+  std::vector<int4_t> w_q4(kOut * (kIn / 2));
+  for (size_t i = 0; i < w_q4.size(); ++i) {
+    int8_t lo = static_cast<int8_t>((static_cast<int>(i * 3) % 15) - 7);
+    int8_t hi = static_cast<int8_t>((static_cast<int>(i * 5 + 1) % 15) - 7);
+    w_q4[i] = int4_t{lo, hi};
+  }
+  std::vector<float> scales(kBlocks);
+  std::vector<float> zps(kBlocks);
+  for (int i = 0; i < kBlocks; ++i) {
+    scales[i] = 0.0625f * static_cast<float>((i % 4) + 1);
+    zps[i] = (i % 2 == 0) ? -1.5f : 2.0f;
+  }
+
+  auto lazy_buf =
+      std::make_shared<LazyBlockwiseFcTestBuffer>(w_q4, scales, zps);
+  std::weak_ptr<LazyBlockwiseFcTestBuffer> weak_buf = lazy_buf;
+  using ZeroPointPresence = BlockwiseQuantization::ZeroPointPresence;
+  auto lazy_bq = BlockwiseQuantization::CreateLazily(
+      kBlockSize, /*quantized_dimension=*/0, kBlocks,
+      [weak_buf]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+        if (auto buf = weak_buf.lock()) {
+          return buf->EnsureParams();
+        }
+        return {};
+      },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points = ZeroPointPresence::kMayHaveFloat,
+      });
+  lazy_buf->BindQuantization(lazy_bq);
+
+  MlDriftClBackend::Environment shared_env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&shared_env), IsOk());
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::shared_ptr<std::vector<uint8_t>>>
+      streamed_payloads;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.GetData().begin(),
+                                                        desc.GetData().end());
+    shared_weights.host_data.insert_or_assign(
+        name, Runner::SharedWeightsCache::HostData{
+                  .data = absl::MakeConstSpan(*bytes), .owner = bytes});
+    streamed_payloads.insert_or_assign(name, std::move(bytes));
+    return true;
+  };
+
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+  TensorMLD w({.name = "lazy_fc.weight",
+               .type = Type::kI4,
+               .shape = {kOut, kIn},
+               .buffer = lazy_buf,
+               .quantization = lazy_bq});
+  TensorMLD y = FullyConnected(x, w);
+  y.SetName("y");
+
+  Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32, &shared_env,
+                &shared_weights);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+
+  // Weights, scales, and ZPs streamed once in `StreamPrepareInt4Weights`
+  // and lazy payloads + scales were immediately released prior to
+  // `AppendGpuModelBuilder`.
+  EXPECT_EQ(lazy_buf->lock_calls(), 1);
+  EXPECT_EQ(lazy_buf->materialize_calls(), 1);
+  EXPECT_EQ(lazy_buf->release_calls(), 1);
+  EXPECT_FALSE(lazy_buf->IsMaterialized());
+  EXPECT_FALSE(lazy_bq->IsMaterialized());
+  EXPECT_TRUE(lazy_bq->scales.empty());
+
+  const int dt = static_cast<int>(ml_drift::DataType::kFloat32);
+  EXPECT_TRUE(streamed_payloads.contains("lazy_fc.weight"));
+  EXPECT_TRUE(
+      streamed_payloads.contains("lazy_fc.weight:scale:" + std::to_string(dt)));
+  EXPECT_TRUE(
+      streamed_payloads.contains("lazy_fc.weight:zp:" + std::to_string(dt)));
+
+  shared_weights.on_pack = nullptr;
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+
+  std::vector<float> x_vals(kIn);
+  for (int i = 0; i < kIn; ++i) {
+    x_vals[i] = 0.25f * static_cast<float>((i % 7) - 3);
+  }
+  TensorMLD fed_x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kIn}, .buffer = x_vals});
+  ASSERT_THAT(runner.SetInput("x", fed_x), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                  runner.GetFloatOutput("y"));
+  ASSERT_EQ(actual.size(), kOut);
+
+  std::vector<float> expected(kOut, 0.0f);
+  for (int o = 0; o < kOut; ++o) {
+    for (int i = 0; i < kIn; ++i) {
+      const size_t pair_idx = (static_cast<size_t>(o) * kIn + i) / 2;
+      const int q = (i % 2 == 0) ? w_q4[pair_idx].a : w_q4[pair_idx].b;
+      const int blk = o * (kIn / kBlockSize) + (i / kBlockSize);
+      const float w_f = (static_cast<float>(q) - zps[blk]) * scales[blk];
+      expected[o] += x_vals[i] * w_f;
+    }
+  }
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-3f), expected));
 }
 
 }  // namespace

@@ -19,7 +19,6 @@
 #include <android/log.h>
 #endif  // defined(__ANDROID__)
 
-#include "QnnLog.h"  // from @qairt
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
@@ -145,6 +144,22 @@ void AbslStringify(Sink& sink, BackendType v) {
       break;
   }
   absl::Format(&sink, "%s(%d)", name, static_cast<int>(v));
+}
+
+const char* BackendTypeToIrName(BackendType type) {
+  switch (type) {
+    case BackendType::kGpuBackend:
+      return "GPU";
+    case BackendType::kDspBackend:
+      return "DSP";
+    case BackendType::kLpaiBackend:
+      return "LPAI";
+    case BackendType::kHtpBackend:
+    case BackendType::kIrBackend:
+    case BackendType::kUndefinedBackend:
+      return "HTP";
+  }
+  return "HTP";
 }
 
 template <typename Sink>
@@ -615,6 +630,12 @@ std::vector<std::int32_t> Options::GetDumpTensorIds() const {
   return dump_tensor_ids_;
 }
 
+void Options::SetTensorDumpDir(absl::string_view tensor_dump_dir) {
+  tensor_dump_dir_ = tensor_dump_dir;
+}
+
+absl::string_view Options::GetTensorDumpDir() const { return tensor_dump_dir_; }
+
 absl::string_view Options::GetIrJsonDir() const { return ir_json_dir_; }
 
 void Options::SetIrJsonDir(absl::string_view ir_json_dir) {
@@ -772,6 +793,14 @@ std::uint32_t Options::GetLpaiCoreSelection() const {
   return lpai_core_selection_;
 }
 
+void Options::SetLpaiPrepareConfig(absl::string_view lpai_prepare_config) {
+  lpai_prepare_config_ = lpai_prepare_config;
+}
+
+absl::string_view Options::GetLpaiPrepareConfig() const {
+  return lpai_prepare_config_;
+}
+
 void Options::SetQnnLibDir(absl::string_view qnn_lib_dir) {
   qnn_lib_dir_ = qnn_lib_dir;
 }
@@ -871,10 +900,12 @@ std::string Options::Dump() const {
   field(2, "LpaiClientPerfType", lpai_client_perf_type_);
   field(2, "LpaiCoreAffinityType", lpai_core_affinity_type_);
   field(2, "LpaiCoreSelection", lpai_core_selection_);
+  field(2, "LpaiPrepareConfig", lpai_prepare_config_);
 
   // --- DEBUG ---
   absl::StrAppend(&out, "[DEBUG]\n");
   field(2, "DumpTensorIds", absl::StrJoin(dump_tensor_ids_, ","));
+  field(2, "TensorDumpDir", tensor_dump_dir_);
   field(2, "SchematicDir", schematic_dir_);
 
   // Strip the trailing space empty values leave after " : ".

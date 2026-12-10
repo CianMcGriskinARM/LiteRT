@@ -47,6 +47,14 @@ struct PersistentWeightCacheOptions {
   // byte would page in the whole file when mapping); the index and the file
   // size are always checked.
   bool verify_all_bytes = true;
+  // Only loads an existing valid cache: on a miss, `Open` returns the load
+  // error instead of starting a new build (no rebuild warning, no temporary
+  // file).
+  bool load_only = false;
+  // Skips loading and starts a new build, which atomically replaces the file
+  // at the path when the build finishes (e.g. after its contents were
+  // rejected).
+  bool force_rebuild = false;
 };
 
 // A file of packed constant weight descriptors (the GPU-layout weights of
@@ -113,16 +121,25 @@ class PersistentWeightCache {
 
   // Appends `extra_entries` (skipping names already in `path`) to an existing
   // valid cache at `path` for `identifier` via a temporary file renamed over
-  // `path`. Returns OK without touching (or checking) `path` when
-  // `extra_entries` is empty; otherwise fails if `path` cannot be opened and
-  // verified for `identifier`. Static: it works on the file at `path`, not on
-  // an opened cache (it opens the file itself and builds the new one in its
-  // own temporary cache).
+  // `path`. On Apple APFS when `!verify_all_bytes`, clones `path` with
+  // copy-on-write (`clonefile`) and appends only the new entries plus a delta
+  // index; falls back to rewriting the cache on other filesystems or when
+  // `verify_all_bytes` is true. Returns OK without touching (or checking)
+  // `path` when `extra_entries` is empty; otherwise fails if `path` cannot be
+  // opened and verified for `identifier`. Static: it works on the file at
+  // `path`, not on an opened cache.
   static absl::Status Append(
       absl::string_view path, uint64_t identifier,
       absl::Span<const std::pair<std::string, ::ml_drift::TensorDescriptor>>
           extra_entries,
       bool verify_all_bytes = true);
+
+  // Tests: exercises the incremental delta-index append path on any filesystem
+  // by copying `path` to a temporary file before appending.
+  static absl::Status AppendIncrementalForTesting(
+      absl::string_view path, uint64_t identifier,
+      absl::Span<const std::pair<std::string, ::ml_drift::TensorDescriptor>>
+          extra_entries);
 
   // Internal: an index entry, the location and CRC32Cs of one weight in the
   // file. Public only so that the index (de)serialization in the .cc file can
@@ -147,6 +164,11 @@ class PersistentWeightCache {
  private:
   PersistentWeightCache();
 
+  // POSIX: opens and validates the parent directory of `path_` once; every
+  // later file operation is relative to it. No-op on Windows.
+  absl::Status OpenParentDir();
+  // Removes the temporary file being built, if any.
+  void RemoveTmpFile();
   absl::Status Load(uint64_t identifier, const Options& options);
   absl::Status StartBuild(uint64_t identifier);
   absl::Status InsertRaw(const std::string& name,
@@ -159,6 +181,11 @@ class PersistentWeightCache {
 
   std::string path_;
   std::string tmp_path_;
+  // POSIX: the validated parent directory of `path_`, and the names of the
+  // cache and temporary files in it.
+  int dir_fd_ = -1;
+  std::string file_name_;
+  std::string tmp_name_;
   std::unique_ptr<::ml_drift::SerializationWeightCache> cache_;
   bool loaded_ = false;
   bool building_ = false;

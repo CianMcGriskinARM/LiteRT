@@ -51,8 +51,6 @@ using ::litert::internal::AttachInput;
 using ::litert::internal::AttachOutput;
 using ::litert::internal::DCE;
 using ::litert::internal::MarkDead;
-using ::litert::internal::TflBuffer;
-using ::litert::internal::TflBufferPtr;
 using ::litert::internal::TflOpCode;
 using ::litert::internal::TflOpCodePtr;
 using ::litert::internal::TflOptions;
@@ -215,45 +213,6 @@ LiteRtSignatureT MakeDefaultSignature(LiteRtSubgraph subgraph) {
   return {};
 }
 
-void LiteRtModelT::TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                                      std::vector<size_t> indices) {
-  if (indices.empty()) {
-    return;
-  }
-  std::sort(indices.begin(), indices.end());
-  indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-  std::vector<int> new_inds(subgraphs_.Size(), 0);
-  auto num_removed = 0;
-  auto i = indices.begin();
-  for (size_t j = 0; j < new_inds.size(); ++j) {
-    if (i != indices.end() && *i == j) {
-      ++num_removed;
-      // Keep track of removed sgs just for dcheck.
-      new_inds[j] = -1;
-      ++i;
-      continue;
-    }
-    new_inds[j] = j - num_removed;
-  }
-
-  ForEachIr(
-      this, [&](LiteRtSubgraph subgraph, int32_t subgraph_index, LiteRtOp op) {
-        if (op->OpCode() != kLiteRtOpCodeShloComposite) {
-          return;
-        }
-        auto opts = litert::internal::TakeTflOptions2(*op);
-        auto& decomp_ind =
-            opts.AsStableHLOCompositeOptions()->decomposition_subgraph_index;
-        // Skip update for decomposition ops that are already removed.
-        if (decomp_ind != -1) {
-          const auto new_ind = new_inds[decomp_ind];
-          decomp_ind = new_ind;
-        }
-        litert::internal::SetTflOptions2(*op, std::move(opts));
-      });
-  subgraphs_.TransferTo(dest, std::move(indices));
-}
-
 litert::Expected<std::vector<int32_t>> LiteRtModelT::MoveSubgraphsTo(
     LiteRtSubgraphT::Alloc& dest, std::vector<size_t> ordered_indices,
     bool remap_moved) {
@@ -341,9 +300,11 @@ litert::Expected<std::vector<int32_t>> LiteRtModelT::MoveSubgraphsTo(
   return kept_map;
 }
 
-LiteRtModelT LiteRtModelT::Yank(std::vector<size_t> indices) {
+litert::Expected<LiteRtModelT> LiteRtModelT::Yank(
+    std::vector<size_t> ordered_indices) {
   LiteRtSubgraphT::Alloc yanked;
-  TransferSubgraphTo(yanked, std::move(indices));
+  LITERT_RETURN_IF_ERROR(MoveSubgraphsTo(yanked, std::move(ordered_indices),
+                                         /*remap_moved=*/true));
 
   LiteRtModelT res;
   res.TransferSubgraphsFrom(std::move(yanked));
@@ -379,6 +340,22 @@ litert::Expected<std::vector<int32_t>> LiteRtModelT::DiscardSubgraphs(
   return kept_map;
 }
 
+litert::Expected<void> LiteRtModelT::AbsorbSubgraphsFrom(
+    LiteRtModelT& other, std::vector<size_t> ordered_indices) {
+  if (&other == this) {
+    return ::litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
+                                "Cannot absorb subgraphs from the same model");
+  }
+  if (other.Buffers() != Buffers()) {
+    return ::litert::Unexpected(
+        kLiteRtStatusErrorInvalidArgument,
+        "Absorbed subgraphs must share the model's buffer manager");
+  }
+  LITERT_RETURN_IF_ERROR(other.MoveSubgraphsTo(
+      subgraphs_, std::move(ordered_indices), /*remap_moved=*/true));
+  return {};
+}
+
 LiteRtWeightsT& LiteRtBuilderT::BuildWeights(const uint8_t* data, size_t size,
                                              LiteRtTensor tensor) {
   ABSL_DCHECK(tensor != nullptr) << "Tensor is null";
@@ -394,6 +371,7 @@ LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtWeightsT& weights,
                                            TensorType tensor_type,
                                            std::optional<std::string> name) {
   LiteRtTensorT& tensor = subgraph_.EmplaceTensor();
+  tensor.SetSubgraph(nullptr);
   tensor.SetType(tensor_type);
   tensor.SetQarams(quantization);
   if (weights.GetBufferManager() != nullptr &&
@@ -414,8 +392,10 @@ LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtWeightsT& weights,
 }
 
 LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtTensorT& src) {
-  return BuildTensor(src.Weights(), src.Qparams(), src.Type(),
-                     std::string(src.Name()));
+  LiteRtTensorT& tensor = BuildTensor(src.Weights(), src.Qparams(), src.Type(),
+                                      std::string(src.Name()));
+  tensor.SetBlockShape(src.BlockShape());
+  return tensor;
 }
 
 LiteRtOpT& LiteRtBuilderT::BuildOp(LiteRtOpCode code,
@@ -628,6 +608,7 @@ bool IsTensorDead(const LiteRtTensorT& tensor) {
 void CloneTo(const LiteRtTensorT& src, LiteRtTensorT& dest) {
   dest.SetName({src.Name().cbegin(), src.Name().cend()});
   dest.SetQarams(src.Qparams());
+  dest.SetBlockShape(src.BlockShape());
   dest.SetType(src.Type());
   dest.SetTensorIndex(src.TensorIndex());
 
@@ -830,6 +811,13 @@ bool IsConstant(const LiteRtTensorT& tensor) {
 // TODO: reuse this in cc api.
 bool IsSubgraphInput(const LiteRtTensorT& tensor) {
   return !IsConstant(tensor) && tensor.DefiningOp() == nullptr;
+}
+
+bool IsSubgraphOutput(const LiteRtTensorT& tensor) {
+  if (tensor.Subgraph() == nullptr) {
+    return false;
+  }
+  return FindOutput(*tensor.Subgraph(), tensor).has_value();
 }
 
 void AttachInput(LiteRtTensor tensor, LiteRtOpT& op) {

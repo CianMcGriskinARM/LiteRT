@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
-    "//litert/python:pytype.bzl",
-    "pytype_strict_binary",
-    "pytype_strict_contrib_test",
-    "pytype_strict_library",
+    "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
+    pytype_strict_binary = "coreai_pytype_strict_binary",
+    pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
 )
 
 package(
@@ -29,9 +29,10 @@ _NON_WINDOWS = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "aot_compile",
     srcs = ["aot_compile.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":prepare_for_npu",
@@ -43,10 +44,11 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
-    name = "aot_compile_main_lib",
-    srcs = ["aot_compile_main.py"],
+py_library(
+    name = "aot_compile_cli",
+    srcs = ["aot_compile_cli.py"],
     target_compatible_with = _NON_WINDOWS,
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":aot_compile",
@@ -54,11 +56,24 @@ pytype_strict_library(
         "//litert/python/aot/vendors",  # buildcleaner: keep
         "//litert/python/aot/vendors:fallback_backend",
         "//litert/python/aot/vendors:import_vendor",
+        "//litert/python/aot/vendors/apple_coreai:apple_coreai_backend",  # buildcleaner: keep
+        "//litert/python/aot/vendors/apple_coreai:target",
         "//litert/python/aot/vendors/google_tensor:target",
         "//litert/python/aot/vendors/intel_openvino:target",
         "//litert/python/aot/vendors/mediatek:target",
         "//litert/python/aot/vendors/qualcomm:target",
         "//litert/python/aot/vendors/samsung:target",
+    ],
+)
+
+py_library(
+    name = "aot_compile_main_lib",
+    srcs = ["aot_compile_main.py"],
+    target_compatible_with = _NON_WINDOWS,
+    # copybara:uncomment type_checking = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":aot_compile_cli",
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
     ],
@@ -92,6 +107,7 @@ pytype_strict_contrib_test(
         "//litert/python/aot/core:common",
         "//litert/python/aot/vendors:fallback_backend",
         "//litert/python/aot/vendors:import_vendor",
+        "//litert/vendors/apple_coreai/tools:fake_coreai_build",
         "@absl_py//absl:app",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:flagsaver",
@@ -131,9 +147,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "prepare_for_npu",
     srcs = ["prepare_for_npu.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/core:aot_types",
         "//litert/python/aot/core:common",

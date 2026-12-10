@@ -42,8 +42,14 @@ namespace {
 
 constexpr uint64_t kGranule = 1 << 16;
 constexpr uint64_t kFileBytes = 1 << 20;
+#ifdef _WIN32
+// The builder takes the views LiteRT makes there, of whole files (a view
+// starts at a multiple of the 64 KiB allocation granularity in any case).
+constexpr uint64_t kMapOffset = 0;
+#else
 // The file is mapped from this offset, as a model inside a container is.
 constexpr uint64_t kMapOffset = 1 << 14;
+#endif
 
 // A file of known bytes with a private writable mapping of part of it.
 class WeightStoreBuilderTest : public ::testing::Test {
@@ -67,6 +73,9 @@ class WeightStoreBuilderTest : public ::testing::Test {
   void TearDown() override {
     munmap(mapping_, kFileBytes - kMapOffset);
     unlink(path_.c_str());
+    if (!second_path_.empty()) {
+      EXPECT_EQ(unlink(second_path_.c_str()), 0);
+    }
   }
 
   // The bytes [offset, offset + size) of the file, through the mapping.
@@ -75,6 +84,9 @@ class WeightStoreBuilderTest : public ::testing::Test {
   }
 
   std::string path_;
+  // A second name of the file that a test made. It is removed after the
+  // mapping: Windows may refuse to remove a name of a file that has a view.
+  std::string second_path_;
   uint8_t* mapping_ = nullptr;
 };
 
@@ -254,6 +266,33 @@ TEST_F(WeightStoreBuilderTest, NeedsAMappedFileAndAValidGranule) {
   unlink(other.c_str());
 }
 
+// A model file can have a second name (a hard link): `litert-lm import` gives
+// the file of its download cache one in its model folder, and the model then
+// loads through that one. The file here was written and first mapped through
+// its first name, which is the name Windows gives every view of it.
+TEST_F(WeightStoreBuilderTest, FindsTheMappingOfAFileGivenByItsSecondName) {
+  const std::string second = path_ + ".second";
+  ASSERT_EQ(link(path_.c_str(), second.c_str()), 0);
+  second_path_ = second;
+  const int fd = open(second.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  auto* view = static_cast<uint8_t*>(mmap(nullptr, kFileBytes - kMapOffset,
+                                          PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                                          fd, kMapOffset));
+  close(fd);
+  ASSERT_NE(view, MAP_FAILED);
+  {
+    auto builder =
+        TensorRtWeightStoreBuilder::Create(second, kGranule, kGranule);
+    ASSERT_TRUE(builder.HasValue()) << builder.Error().Message();
+    auto offset =
+        (*builder)->SourceOffset({view + (100000 - kMapOffset), 1000});
+    ASSERT_TRUE(offset.HasValue()) << offset.Error().Message();
+    EXPECT_EQ(*offset, 100000u);
+  }
+  ASSERT_EQ(munmap(view, kFileBytes - kMapOffset), 0);
+}
+
 #ifdef _WIN32
 // Most pages of a large view that nothing touched are under page tables that
 // were never made, and come without working set information: they are taken
@@ -289,12 +328,15 @@ TEST(WeightStoreWindowsTest, TakesPagesThatHaveNoPageTableWithoutReadingThem) {
       kTableSpan;
   const auto* untouched =
       reinterpret_cast<const uint8_t*>(span + kTableSpan / 2);
-  ASSERT_EQ(flags(untouched), 0u) << "the page has a page table already";
+  // Such a page comes without any information, or (Windows 11 24H2) as a page
+  // of the file that is not in the working set: not resident (bit 0) either
+  // way, and it must stay so.
+  ASSERT_EQ(flags(untouched) & 1, 0u) << "the page is resident already";
   auto offset = (*builder)->SourceOffset({untouched, 64 << 10});
   ASSERT_TRUE(offset.HasValue()) << offset.Error().Message();
   EXPECT_EQ(*offset, static_cast<uint64_t>(untouched - view));
   for (uint64_t at = 0; at < (64 << 10); at += 4096) {
-    EXPECT_EQ(flags(untouched + at), 0u) << "read at " << at;
+    EXPECT_EQ(flags(untouched + at) & 1, 0u) << "read at " << at;
   }
   // A page written in another span, then moved out of the working set.
   volatile uint8_t* written =

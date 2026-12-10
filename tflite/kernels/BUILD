@@ -1441,6 +1441,7 @@ cc_test(
     srcs = ["batch_matmul_blockwise_test.cc"],
     deps = [
         ":kernel_util",
+        ":test_delegate_providers_lib",
         ":test_main",
         "//tflite/core:framework_stable",
         "//tflite/core/c:common",
@@ -1463,6 +1464,7 @@ cc_test(
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1679,6 +1681,7 @@ cc_test(
     srcs = ["dequantize_blockwise_test.cc"],
     deps = [
         ":kernel_util",
+        ":test_delegate_providers_lib",
         ":test_main",
         ":test_util",
         "//tflite/core:framework_stable",
@@ -2326,6 +2329,7 @@ cc_test(
         "//tflite:string",
         "//tflite/core:framework_stable",
         "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_googletest//:gtest",
         "@flatbuffers",
@@ -2339,6 +2343,7 @@ cc_test(
     deps = [
         ":kernel_util",
         ":reference_ops",
+        ":test_delegate_providers_lib",
         ":test_main",
         "//tflite/core:framework_stable",
         "//tflite/core/c:common",
@@ -2998,6 +3003,7 @@ cc_test(
     srcs = ["while_test.cc"],
     tags = ["tflite_not_portable_ios"],
     deps = [
+        ":control_flow_common",
         ":subgraph_test_util",
         ":test_main",
         "//tflite:framework_stable",
@@ -3627,7 +3633,10 @@ tflite_combine_cc_tests(
 # Test the YNNPACK delegate
 tflite_combine_cc_tests(
     name = "combined_all_kernel_with_ynnpack_tests",
-    args = ["--use_ynnpack=true"],
+    args = [
+        "--use_ynnpack=true",
+        "--ynnpack_enable_blockwise_quantization=true",
+    ],
     deps_conditions = [":test_main"],
     shard_count = 50,
     tags = ["nochromiumos_arm"],  # b/436979680

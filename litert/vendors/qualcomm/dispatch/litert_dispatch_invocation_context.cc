@@ -40,6 +40,7 @@
 #include "QnnProfile.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
 #include "absl/base/no_destructor.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -85,6 +86,14 @@ std::string_view inline GetEventUnit(QnnProfile_EventUnit_t unit) {
 }
 
 namespace {
+std::filesystem::path GetTensorDumpFolder(const ::qnn::Options& options) {
+  auto dump_dir = options.GetTensorDumpDir();
+  if (dump_dir.empty()) {
+    dump_dir = "dumped_tensors";
+  }
+  return std::filesystem::path(std::string(dump_dir));
+}
+
 bool IsPerformanceModeSet(const ::qnn::Options& options,
                           ::qnn::BackendType backend_type) {
   switch (backend_type) {
@@ -143,12 +152,14 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
       });
 
   output_buffer_handles_.resize(real_outputs.size());
+  have_dump_tensors_ = !dumped_outputs.empty();
 
   outputs_.clear();
   std::move(real_outputs.begin(), real_outputs.end(),
             std::back_inserter(outputs_));
   std::move(dumped_outputs.begin(), dumped_outputs.end(),
             std::back_inserter(outputs_));
+  dump_folder_ = GetTensorDumpFolder(qnn_manager_.GetOptions());
 }
 
 LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
@@ -182,12 +193,14 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
       });
 
   output_buffer_handles_.resize(real_outputs.size());
+  have_dump_tensors_ = !dumped_outputs.empty();
 
   outputs_.clear();
   std::move(real_outputs.begin(), real_outputs.end(),
             std::back_inserter(outputs_));
   std::move(dumped_outputs.begin(), dumped_outputs.end(),
             std::back_inserter(outputs_));
+  dump_folder_ = GetTensorDumpFolder(qnn_manager_.GetOptions());
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
@@ -228,8 +241,8 @@ LiteRtDispatchInvocationContextT::Create(
     static absl::NoDestructor<QnnManager::ContextHandle> empty_context_handle;
     return Ptr(new LiteRtDispatchInvocationContextT(
         qnn, qnn_backend, &device_context, empty_context_handle.get(),
-        jit_graph->context_handle, nullptr, 0, graph_handle, jit_graph->inputs,
-        jit_graph->outputs));
+        jit_graph->context_handle, jit_graph->profile_handle, 0, graph_handle,
+        jit_graph->inputs, jit_graph->outputs));
   }
 
   auto exec_bytecode_ptr =
@@ -279,10 +292,16 @@ LiteRtDispatchInvocationContextT::Create(
     }
   }
 
+  absl::flat_hash_set<std::string> graph_names;
+  graph_names.reserve(graphs.size());
+  for (const auto& graph : graphs) {
+    graph_names.emplace(graph.Name());
+  }
   LITERT_ASSIGN_OR_RETURN(
       const auto& context_handle,
       device_context.GetOrCreateContext(
-          exec_bytecode_ptr, exec_bytecode_buffer->size, profile_handle));
+          exec_bytecode_ptr, exec_bytecode_buffer->size, std::move(graph_names),
+          function_name, profile_handle));
 
   Qnn_GraphHandle_t graph_handle;
   if (auto status = qnn.Api()->graphRetrieve(context_handle.Get(),
@@ -545,11 +564,10 @@ Expected<void> LiteRtDispatchInvocationContextT::Execute() {
     LITERT_RETURN_IF_ERROR(Profile());
   }
 
-  // TODO (chunhsue-qti): pass folder as option
-  std::string dump_folder = "/data/local/tmp/dumped_tensors/";
+  if (!have_dump_tensors_) return {};
   for (int i = 0; i < outputs_.size(); ++i) {
     if (outputs_.at(i).IsMarkedDump()) {
-      auto status = WriteTensorTo(dump_folder, outputs_[i]);
+      auto status = WriteTensorTo(dump_folder_, outputs_[i]);
       if (!status) {
         LITERT_LOG(LITERT_ERROR, "Failed to dump tensor id: %d", i);
       }

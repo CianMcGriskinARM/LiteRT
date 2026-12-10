@@ -41,6 +41,7 @@
 #include "litert/core/model/ops/concatenation.h"
 #include "litert/core/model/ops/convolution.h"
 #include "litert/core/model/ops/expand_dims.h"
+#include "litert/core/model/ops/fill.h"
 #include "litert/core/model/ops/gather.h"
 #include "litert/core/model/ops/matmul.h"
 #include "litert/core/model/ops/one_hot.h"
@@ -56,6 +57,7 @@
 #include "litert/core/model/ops/simple_unary.h"
 #include "litert/core/model/ops/slice.h"
 #include "litert/core/model/ops/spatial.h"
+#include "litert/core/model/ops/split.h"
 #include "litert/core/model/ops/squeeze.h"
 #include "litert/core/model/ops/tile.h"
 #include "litert/core/model/ops/topk.h"
@@ -268,8 +270,6 @@ void ShapeInferenceEngine::RegisterStandardOps() {
                    AdaptToStatelessOpInferrer(InferEmbeddingLookup));
   RegisterInferrer(kLiteRtOpCodeTflFullyConnected,
                    AdaptToStatelessOpInferrer(InferFullyConnected));
-  RegisterInferrer(kLiteRtOpCodeTflGather,
-                   AdaptToStatelessOpInferrer(InferGather));
   RegisterInferrer(kLiteRtOpCodeTflGatherNd,
                    AdaptToStatelessOpInferrer(InferGatherNd));
   RegisterInferrer(kLiteRtOpCodeTflHashtableLookup,
@@ -346,6 +346,12 @@ void ShapeInferenceEngine::RegisterStandardOps() {
                    static_cast<StatelessFuncPtr>(InferStridedSlice));
   RegisterInferrer(kLiteRtOpCodeTflTile,
                    static_cast<StatelessFuncPtr>(InferTile));
+  RegisterInferrer(kLiteRtOpCodeTflFill, InferFill);
+  RegisterInferrer(kLiteRtOpCodeTflSplit,
+                   static_cast<StatelessFuncPtr>(InferSplit));
+  RegisterInferrer(kLiteRtOpCodeTflSplitV, InferSplitV);
+  RegisterInferrer(kLiteRtOpCodeTflGather,
+                   static_cast<StatelessFuncPtr>(InferGather));
 
   // SHLO composite ops (e.g. `odml.scaled_dot_product_attention`) carry their
   // semantics in a separate decomposition subgraph referenced by
@@ -366,13 +372,11 @@ void ShapeInferenceEngine::RegisterStandardOps() {
     if (!model_ || !op) {
       return kLiteRtStatusErrorUnsupportedOpShapeInferer;
     }
-    const auto decomp_index =
-        litert::internal::CompositeDecompositionIndex(*op);
-    if (!decomp_index.has_value() || *decomp_index < 0 ||
-        static_cast<size_t>(*decomp_index) >= model_->NumSubgraphs()) {
+    LiteRtSubgraphT* decomp_subgraph =
+        litert::internal::CompositeDecomposition(*model_, *op);
+    if (decomp_subgraph == nullptr) {
       return kLiteRtStatusErrorUnsupportedOpShapeInferer;
     }
-    LiteRtSubgraphT* decomp_subgraph = model_->Subgraphs()[*decomp_index];
     if (ctx.GetNumInputs() != decomp_subgraph->Inputs().size() ||
         ctx.GetNumOutputs() != decomp_subgraph->Outputs().size()) {
       return kLiteRtStatusErrorShapeInferenceFailed;

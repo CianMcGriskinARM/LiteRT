@@ -25,6 +25,8 @@
 
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
@@ -328,11 +330,18 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     } else {
       const LiteRtNvidiaGemmShape shape = GemmShape(rows);
       if (LiteRtNvidiaSubbyteGemmWeightBytes(&shape) == WeightBytes()) {
-        // The int8 tensor cores take the per-channel products, and the
-        // blockwise ones with LITERT_NVIDIA_GEMM_INT8_BLOCKWISE=1
-        // (LITERT_NVIDIA_GEMM_INT8=0 keeps the fp16 kernel for every product).
-        if (Int8GemmEnabled() && LiteRtNvidiaInt8GemmSupports(&shape) &&
-            (scale_block_ == 0 || Int8BlockwiseEnabled(int8_blockwise_))) {
+        // Signed INT8 per-channel weights take the FP16 tensor-core kernel
+        // (subbyte_gemm_w8.cu). Signed INT4 weights take the int8 tensor cores
+        // for per-channel products, and blockwise ones with
+        // LITERT_NVIDIA_GEMM_INT8_BLOCKWISE=1 (LITERT_NVIDIA_GEMM_INT8=0 keeps
+        // the fp16 kernel for every INT4 product).
+        if (bit_width_ == 8) {
+          status = LiteRtNvidiaLaunchBf16Int8GemmNormed(
+              &shape, inputs[0], norm_scale, norm_eps_, norm_multiplier_,
+              weights, scales, outputs[0], workspace, stream);
+        } else if (Int8GemmEnabled() && LiteRtNvidiaInt8GemmSupports(&shape) &&
+                   (scale_block_ == 0 ||
+                    Int8BlockwiseEnabled(int8_blockwise_))) {
           status = LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
               &shape, inputs[0], positions, norm_scale, norm_eps_,
               norm_multiplier_, weights, scales, outputs[0], workspace, stream);
@@ -415,8 +424,12 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   }
 
   LiteRtNvidiaGemmShape GemmShape(int64_t rows) const noexcept {
-    return {static_cast<int32_t>(rows), columns_, OutputChannels(), gate_,
-            scale_block_};
+    return {static_cast<int32_t>(rows),
+            columns_,
+            OutputChannels(),
+            gate_,
+            scale_block_,
+            bit_width_};
   }
 
   nvinfer1::DataType WeightsType() const noexcept {
@@ -687,12 +700,12 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       columns <= 0 || columns % 16 != 0) {
     return nullptr;
   }
-  // The rows' positions are the GEMM's (its int8 path's outlier dims).
-  if (row_positions && !gemm) {
+  // The rows' positions are the INT4 GEMM's (its int8 path's outlier dims).
+  if (row_positions && (!gemm || bit_width == 8)) {
     return nullptr;
   }
-  // INT8 weights run on the batched GEMV only (decode and verify rows).
-  if (bit_width == 8 && (gemm || gate != 0 || scale_block != 0)) {
+  // INT8 weights are per-channel and un-gated.
+  if (bit_width == 8 && (gate != 0 || scale_block != 0)) {
     return nullptr;
   }
   // A fused norm needs INT4 weights (the blockwise kernels, or the
@@ -730,8 +743,10 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
   if (gemm) {
     // Any number of activation rows the GEMM supports.
     const LiteRtNvidiaGemmShape shape = {
-        128, columns, gate != 0 ? rows / 2 : rows, gate, scale_block};
-    if (bit_width != 4 || !LiteRtNvidiaSubbyteGemmSupports(&shape)) {
+        128,  columns,     gate != 0 ? rows / 2 : rows,
+        gate, scale_block, bit_width};
+    if ((bit_width != 4 && bit_width != 8) ||
+        !LiteRtNvidiaSubbyteGemmSupports(&shape)) {
       return nullptr;
     }
   }
@@ -742,7 +757,10 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       slot_rows ? 1 : 0);
 }
 
-void EnsureSubbyteGemvPluginRegistered() noexcept {}
+void EnsureSubbyteGemvPluginRegistered() noexcept {
+  EnsureRotatedLinearProloguePluginRegistered();
+  EnsureConcatLastAxisPluginRegistered();
+}
 
 REGISTER_TENSORRT_PLUGIN(SubbyteGemvPluginCreator);
 

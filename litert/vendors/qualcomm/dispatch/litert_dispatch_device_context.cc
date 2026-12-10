@@ -18,13 +18,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "HTP/QnnHtpMem.h"  // from @qairt
 #include "QnnCommon.h"  // from @qairt
+#include "QnnContext.h"  // from @qairt
 #include "QnnMem.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -36,13 +42,42 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/qualcomm/common.h"
+#include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
+#include "litert/vendors/qualcomm/core/context_config_builder.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
 
 using litert::Expected;
 using litert::Unexpected;
 using litert::qnn::QnnManager;
+
+namespace {
+
+::qnn::ContextConfigs BuildDispatchContextConfigs(
+    const ::qnn::Options& options, std::vector<std::string> enable_graphs) {
+  ::qnn::ContextConfigsBuilder builder;
+  if (!enable_graphs.empty()) {
+    builder.Emplace<::qnn::EnableGraphsConfig>(std::move(enable_graphs));
+  }
+  if (options.GetBackendType() != ::qnn::BackendType::kHtpBackend) {
+    return std::move(builder).Build();
+  }
+  if (options.GetGraphPriority() != ::qnn::GraphPriority::kDefault) {
+    builder.Emplace<::qnn::PriorityConfig>(
+        ::qnn::GetGraphPriorityValue(options.GetGraphPriority()));
+  }
+  if (const uint32_t budget_mb = options.GetHtpFileReadMemoryBudgetMB();
+      budget_mb > 0) {
+    builder.Emplace<::qnn::HtpFileReadMemoryBudgetConfig>(budget_mb);
+  }
+  if (options.GetHtpContextInitAcceleration()) {
+    builder.Emplace<::qnn::HtpInitAccelerationConfig>(true);
+  }
+  return std::move(builder).Build();
+}
+
+}  // namespace
 
 Expected<LiteRtDispatchDeviceContextT::Ptr>
 LiteRtDispatchDeviceContextT::Create(
@@ -50,6 +85,17 @@ LiteRtDispatchDeviceContextT::Create(
     ::qnn::QnnBackend& qnn_backend) {
   return Ptr(
       new LiteRtDispatchDeviceContextT(runtime_context, qnn, qnn_backend));
+}
+
+Expected<void> LiteRtDispatchDeviceContextT::SetExpectedFunctions(
+    absl::flat_hash_set<std::string> expected_functions) {
+  if (!context_registries_.empty()) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Expected functions must be set before any QNN context "
+                      "is created");
+  }
+  expected_functions_ = std::move(expected_functions);
+  return {};
 }
 
 Expected<LiteRtTensorBuffer> LiteRtDispatchDeviceContextT::GetTensorBuffer(
@@ -247,30 +293,64 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
 Expected<const litert::qnn::QnnManager::ContextHandle&>
 LiteRtDispatchDeviceContextT::GetOrCreateContext(
     const void* bytecode_ptr, size_t bytecode_size,
-    Qnn_ProfileHandle_t profile_handle) {
+    absl::flat_hash_set<std::string> available_graphs,
+    absl::string_view required_graph, Qnn_ProfileHandle_t profile_handle) {
+  const size_t available_graph_count = available_graphs.size();
   ContextCacheKey key{bytecode_ptr, bytecode_size};
-  auto it = context_cache_.find(key);
-  if (it != context_cache_.end()) {
+  auto registry_it =
+      context_registries_
+          .try_emplace(key, std::move(available_graphs), expected_functions_)
+          .first;
+  auto& registry = registry_it->second;
+  if (auto* context = registry.FindContext(required_graph)) {
     LITERT_LOG(LITERT_INFO,
                "Reusing cached QNN context for bytecode %p (size %zu)",
                bytecode_ptr, bytecode_size);
-    return *(it->second);
+    return *context;
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      std::vector<std::string> graphs_to_enable,
+      registry.PlanAdditionalGraphsToEnable(required_graph));
+
+  const auto bytecode =
+      absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size);
+  if (!graphs_to_enable.empty() &&
+      graphs_to_enable.size() < available_graph_count) {
+    LITERT_LOG(LITERT_INFO,
+               "Creating new QNN context for bytecode %p (size %zu) with %zu "
+               "of %zu graphs enabled: %s",
+               bytecode_ptr, bytecode_size, graphs_to_enable.size(),
+               available_graph_count,
+               absl::StrJoin(graphs_to_enable, ", ").c_str());
+    const auto context_configs = BuildDispatchContextConfigs(
+        qnn_manager_.GetOptions(), graphs_to_enable);
+    if (auto handle = qnn_manager_.CreateContextHandle(
+            qnn_backend_,
+            context_configs.NullTerminatedConfigs(), bytecode, profile_handle);
+        handle) {
+      return registry.RegisterContext(
+          std::make_unique<QnnManager::ContextHandle>(std::move(*handle)),
+          graphs_to_enable);
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Failed to create QNN context with selected graphs, "
+                 "falling back to enabling all graphs: %s",
+                 handle.Error().Message().c_str());
+    }
   }
 
   LITERT_LOG(LITERT_INFO, "Creating new QNN context for bytecode %p (size %zu)",
              bytecode_ptr, bytecode_size);
-  auto context_handle_expected = qnn_manager_.CreateContextHandle(
-      qnn_backend_, QnnManager::DefaultContextConfigs(),
-      absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size),
-      profile_handle);
-
-  if (!context_handle_expected) {
-    return Unexpected(context_handle_expected.Error());
-  }
-
-  context_cache_[key] = std::make_unique<QnnManager::ContextHandle>(
-      std::move(*context_handle_expected));
-  return *(context_cache_[key]);
+  const auto context_configs = BuildDispatchContextConfigs(
+      qnn_manager_.GetOptions(), /*enable_graphs=*/{});
+  LITERT_ASSIGN_OR_RETURN(
+      auto handle,
+      qnn_manager_.CreateContextHandle(
+          qnn_backend_,
+          context_configs.NullTerminatedConfigs(), bytecode, profile_handle));
+  return registry.RegisterContextWithAllAvailableGraphs(
+      std::make_unique<QnnManager::ContextHandle>(std::move(handle)));
 }
 
 litert::Expected<void> LiteRtDispatchDeviceContextT::UnregisterTensorBuffer(

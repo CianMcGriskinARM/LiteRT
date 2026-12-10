@@ -165,6 +165,11 @@ ABSL_FLAG(litert::qualcomm::QualcommOptions::DspEncoding, qualcomm_dsp_encoding,
 ABSL_FLAG(::litert::tools::IntList, qualcomm_dump_tensor_ids, {},
           "Debug Feature. Ids to dump as outputs. Comma-separated list of "
           "string. Use -1 to dump all op outputs.");
+ABSL_FLAG(
+    std::string, qualcomm_tensor_dump_dir, "",
+    "Directory for tensor dumps during inference. Select tensors at compile "
+    "time with --qualcomm_dump_tensor_ids. Empty uses dumped_tensors/ in the "
+    "current working directory.");
 namespace litert::qualcomm {
 
 bool AbslParseFlag(absl::string_view text,
@@ -600,6 +605,10 @@ ABSL_FLAG(std::string, qualcomm_dsp_skel_dir, "",
           "(libQnnHtpV*Skel.so) used to configure ADSP_LIBRARY_PATH for "
           "FastRPC. If not set, falls back to qualcomm_qnn_lib_dir, then to "
           "the plugin directory (shared_library_dir).");
+
+ABSL_FLAG(std::string, qualcomm_lpai_prepare_config, "",
+          "Path to an LPAI native prepare JSON file. Native prepare JSON is "
+          "supported by QAIRT SDK v2.51.1 or newer.");
 
 namespace litert::qualcomm {
 
@@ -1051,6 +1060,7 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto dump_tensor_ids =
       absl::GetFlag(FLAGS_qualcomm_dump_tensor_ids).elements;
   opts.SetDumpTensorIds(dump_tensor_ids);
+  opts.SetTensorDumpDir(absl::GetFlag(FLAGS_qualcomm_tensor_dump_dir));
 
   const std::string ir_json_dir = absl::GetFlag(FLAGS_qualcomm_ir_json_dir);
   opts.SetIrJsonDir(ir_json_dir);
@@ -1157,6 +1167,10 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto lpai_core_selection =
       absl::GetFlag(FLAGS_qualcomm_lpai_core_selection);
   opts.SetLpaiCoreSelection(lpai_core_selection);
+
+  const std::string lpai_prepare_config =
+      absl::GetFlag(FLAGS_qualcomm_lpai_prepare_config);
+  opts.SetLpaiPrepareConfig(lpai_prepare_config);
 
   return {};
 }

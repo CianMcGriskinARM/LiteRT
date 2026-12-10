@@ -43,6 +43,8 @@
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_parser.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
@@ -269,6 +271,9 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   if (node.operation.type == kShortConvStepType) {
     return CreateShortConvStepFromNode(inputs, outputs, node, model_builder);
   }
+  if (node.operation.type == kL2ClipType) {
+    return CreateL2ClipFromNode(inputs, outputs, node, model_builder);
+  }
   if (node.operation.type == kQsaIndexerUpdateType) {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
                           ? kQsaIndexerStartPosGpuInput
@@ -279,8 +284,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
                                           model_builder);
   }
   if (node.operation.type == kSparseSdpaTransposedType) {
+    const int param_index = inputs.size() > kSparseSdpaParamsGpuInput
+                                ? kSparseSdpaParamsGpuInput
+                                : -1;
     std::vector<::ml_drift::Value*> sdpa_inputs =
-        ResolveInputsWithBufferParam(/*param_index=*/-1, inputs, model_builder);
+        ResolveInputsWithBufferParam(param_index, inputs, model_builder);
     return CreateSparseSdpaTransposedFromNode(sdpa_inputs, outputs, node,
                                               model_builder);
   }

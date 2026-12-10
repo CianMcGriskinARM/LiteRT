@@ -103,7 +103,6 @@ if(LITERT_ENABLE_GPU AND NOT APPLE AND NOT LITERT_PLATFORM_WINDOWS)
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/opencl_wrapper.cc
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/tensor.cc
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/util.cc
-    ${ml_drift_SOURCE_DIR}/ml_drift/cl/default/util.cc
   )
 endif()
 add_dependencies(litert_runtime mldrift_serialization_gen)
@@ -173,5 +172,6 @@ target_compile_definitions(litert_runtime
         $<$<BOOL:${LITERT_PLATFORM_MACOS}>:LITERT_PLATFORM_MACOS>
         $<$<BOOL:${LITERT_PLATFORM_LINUX}>:LITERT_PLATFORM_LINUX>
         $<$<BOOL:${LITERT_PLATFORM_ANDROID}>:LITERT_PLATFORM_ANDROID>
+        $<$<BOOL:${LITERT_PLATFORM_OHOS}>:LITERT_PLATFORM_OHOS>
         $<$<BOOL:${LITERT_PLATFORM_WINDOWS}>:LITERT_PLATFORM_WINDOWS>
 )

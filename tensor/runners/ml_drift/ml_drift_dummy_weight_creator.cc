@@ -17,8 +17,8 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <type_traits>
@@ -39,12 +39,14 @@ limitations under the License.
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
+#include "ml_drift/common/util.h"  // from @ml_drift
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
+#include "tensor/utils/parallel.h"
 
 namespace litert::tensor {
 
@@ -80,7 +82,135 @@ absl::StatusOr<ml_drift::OHWI> ShapeToOHWI(const T& shape) {
                                                      " to MlDrift OHWI."));
   }
 }
+
+struct Int8I4O4RearrangeContext {
+  absl::Span<const int8_t> src;
+  absl::Span<uint8_t> dst;
+  size_t out_channels = 0;
+  size_t in_channels = 0;
+  int dst_group_size = 0;
+  int dst_groups = 0;
+  int src_slices = 0;
+  bool is_linear_i4o4 = false;
+};
+
+void PackInt8I4O4Tile(const Int8I4O4RearrangeContext& ctx, int d, int s,
+                      uint8_t* out_tile) {
+  const size_t s_base = static_cast<size_t>(s) * 4;
+  const size_t d_group_stride = static_cast<size_t>(ctx.dst_group_size);
+  for (int d_group = 0; d_group < ctx.dst_group_size; ++d_group) {
+    const size_t d_ch = (static_cast<size_t>(d) * d_group_stride +
+                         static_cast<size_t>(d_group)) *
+                        4;
+    if (d_ch + 4 <= ctx.out_channels && s_base + 4 <= ctx.in_channels) {
+      const int8_t* r0 = ctx.src.data() + (d_ch + 0) * ctx.in_channels + s_base;
+      const int8_t* r1 = ctx.src.data() + (d_ch + 1) * ctx.in_channels + s_base;
+      const int8_t* r2 = ctx.src.data() + (d_ch + 2) * ctx.in_channels + s_base;
+      const int8_t* r3 = ctx.src.data() + (d_ch + 3) * ctx.in_channels + s_base;
+      for (int k = 0; k < 4; ++k) {
+        out_tile[k * 4 + 0] = static_cast<uint8_t>(r0[k]) ^ 0x80u;
+        out_tile[k * 4 + 1] = static_cast<uint8_t>(r1[k]) ^ 0x80u;
+        out_tile[k * 4 + 2] = static_cast<uint8_t>(r2[k]) ^ 0x80u;
+        out_tile[k * 4 + 3] = static_cast<uint8_t>(r3[k]) ^ 0x80u;
+      }
+    } else {
+      for (int k = 0; k < 4; ++k) {
+        const size_t s_ch = s_base + static_cast<size_t>(k);
+        for (int lane = 0; lane < 4; ++lane) {
+          const size_t o_ch = d_ch + static_cast<size_t>(lane);
+          out_tile[k * 4 + lane] =
+              (o_ch < ctx.out_channels && s_ch < ctx.in_channels)
+                  ? (static_cast<uint8_t>(
+                         ctx.src[o_ch * ctx.in_channels + s_ch]) ^
+                     0x80u)
+                  : 0x80u;
+        }
+      }
+    }
+    out_tile += 16;
+  }
+}
+
+void RearrangeInt8I4O4TileRange(const Int8I4O4RearrangeContext& ctx,
+                                size_t begin, size_t end) {
+  const size_t tile_bytes = static_cast<size_t>(ctx.dst_group_size) * 16;
+  const size_t src_slices = static_cast<size_t>(ctx.src_slices);
+  const size_t dst_groups = static_cast<size_t>(ctx.dst_groups);
+  for (size_t tile = begin; tile < end; ++tile) {
+    const int d = ctx.is_linear_i4o4 ? static_cast<int>(tile / src_slices)
+                                     : static_cast<int>(tile % dst_groups);
+    const int s = ctx.is_linear_i4o4 ? static_cast<int>(tile % src_slices)
+                                     : static_cast<int>(tile / dst_groups);
+    PackInt8I4O4Tile(ctx, d, s, ctx.dst.data() + tile * tile_bytes);
+  }
+}
+
 }  // namespace
+
+bool TryDirectRearrangeInt8AsUint8I4O4(absl::Span<const int8_t> src,
+                                       const ml_drift::OHWI& shape,
+                                       const ml_drift::WeightsDescription& desc,
+                                       absl::Span<uint8_t> dst) {
+  if (shape.h != 1 || shape.w != 1 || shape.o <= 0 || shape.i <= 0) {
+    return false;
+  }
+  if (desc.type != ml_drift::DataType::kUint8 &&
+      desc.type != ml_drift::DataType::kInt8) {
+    return false;
+  }
+  const bool is_linear_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+  const bool is_tex_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4;
+  if (!is_linear_i4o4 && !is_tex_i4o4) {
+    return false;
+  }
+  const int dst_group_size = desc.GetOutputGroupSize();
+  if (dst_group_size <= 0) return false;
+  const int dst_slices = ml_drift::DivideRoundUp(shape.o, 4);
+  const int src_slices = ml_drift::DivideRoundUp(shape.i, 4);
+  const int dst_groups = ml_drift::DivideRoundUp(dst_slices, dst_group_size);
+  const size_t out_channels = static_cast<size_t>(shape.o);
+  const size_t in_channels = static_cast<size_t>(shape.i);
+  if (out_channels > std::numeric_limits<size_t>::max() / in_channels) {
+    return false;
+  }
+  const size_t total_elems = out_channels * in_channels;
+  if (src.size() < total_elems) return false;
+  const size_t dst_groups_sz = static_cast<size_t>(dst_groups);
+  const size_t src_slices_sz = static_cast<size_t>(src_slices);
+  const size_t dst_group_size_sz = static_cast<size_t>(dst_group_size);
+  if (dst_group_size_sz > std::numeric_limits<size_t>::max() / 16 ||
+      dst_groups_sz > std::numeric_limits<size_t>::max() / src_slices_sz) {
+    return false;
+  }
+  const size_t total_tiles = dst_groups_sz * src_slices_sz;
+  const size_t tile_bytes = dst_group_size_sz * 16;
+  if (total_tiles > std::numeric_limits<size_t>::max() / tile_bytes) {
+    return false;
+  }
+  const size_t expected_bytes = total_tiles * tile_bytes;
+  if (dst.size() < expected_bytes) return false;
+
+  const Int8I4O4RearrangeContext ctx{
+      .src = src,
+      .dst = dst,
+      .out_channels = out_channels,
+      .in_channels = in_channels,
+      .dst_group_size = dst_group_size,
+      .dst_groups = dst_groups,
+      .src_slices = src_slices,
+      .is_linear_i4o4 = is_linear_i4o4,
+  };
+  const size_t max_threads = (total_elems >= (512ULL << 10)) ? 8 : 1;
+  ParallelFor(
+      total_tiles, /*min_grain=*/1,
+      [&](size_t begin, size_t end) {
+        RearrangeInt8I4O4TileRange(ctx, begin, end);
+      },
+      max_threads);
+  return true;
+}
 
 ml_drift::TensorDescriptor CreatePackedWeightsTensorDescriptor(
     const ml_drift::WeightsDescription& desc,
@@ -113,6 +243,118 @@ ml_drift::TensorDescriptor CreatePackedWeightsTensorDescriptor(
   weights_td.SetBHWDCShape(
       ml_drift::BHWDC(1, tex_size.y, tex_size.x / 4, 1, 4));
   return weights_td;
+}
+
+bool TryRearrangeInt8AsUint8Direct(absl::Span<const int8_t> src,
+                                   const ml_drift::OHWI& weights_shape,
+                                   const ml_drift::WeightsDescription& desc,
+                                   absl::Span<uint8_t> dst) {
+  if (desc.type != ml_drift::DataType::kUint8 || weights_shape.h != 1 ||
+      weights_shape.w != 1 || weights_shape.o <= 0 || weights_shape.i <= 0) {
+    return false;
+  }
+  const bool is_linear_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+  const bool is_2d_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4;
+  if (!is_linear_i4o4 && !is_2d_i4o4) return false;
+
+  const size_t o_dim = static_cast<size_t>(weights_shape.o);
+  const size_t i_dim = static_cast<size_t>(weights_shape.i);
+  if (src.size() < o_dim * i_dim) return false;
+
+  const size_t dst_group_size = static_cast<size_t>(desc.GetOutputGroupSize());
+  if (dst_group_size == 0) return false;
+  const size_t dst_slices =
+      static_cast<size_t>(ml_drift::DivideRoundUp(weights_shape.o, 4));
+  const size_t src_slices =
+      static_cast<size_t>(ml_drift::DivideRoundUp(weights_shape.i, 4));
+  const size_t dst_groups = (dst_slices + dst_group_size - 1) / dst_group_size;
+  const size_t required_bytes = dst_groups * src_slices * dst_group_size * 16;
+  if (dst.size() < required_bytes) return false;
+
+  const auto* src_u8 = reinterpret_cast<const uint8_t*>(src.data());
+  uint8_t* dst_u8 = dst.data();
+  constexpr size_t kSTile = 16;  // 64 bytes per source row = 1 cache line.
+  const size_t num_s_tiles = (src_slices + kSTile - 1) / kSTile;
+  // Total work units across `(d, s_tile)`; parallelize across whichever axis
+  // provides clean disjoint writes.
+  const size_t total_tiles = dst_groups * num_s_tiles;
+  ParallelFor(
+      total_tiles, /*min_grain=*/1,
+      [&](size_t tile_begin, size_t tile_end) {
+        for (size_t tile = tile_begin; tile < tile_end; ++tile) {
+          const size_t d = tile / num_s_tiles;
+          const size_t s_tile = tile % num_s_tiles;
+          const size_t s_begin = s_tile * kSTile;
+          const size_t s_end = std::min(s_begin + kSTile, src_slices);
+          const size_t base_slice_stride =
+              is_linear_i4o4 ? dst_group_size : dst_groups * dst_group_size;
+          const size_t d_base_offset = is_linear_i4o4
+                                           ? d * src_slices * dst_group_size
+                                           : d * dst_group_size;
+
+          for (size_t dg = 0; dg < dst_group_size; ++dg) {
+            const size_t d_ch = 4 * (d * dst_group_size + dg);
+            if (d_ch + 3 < o_dim) {
+              const uint8_t* r0 = src_u8 + (d_ch + 0) * i_dim;
+              const uint8_t* r1 = src_u8 + (d_ch + 1) * i_dim;
+              const uint8_t* r2 = src_u8 + (d_ch + 2) * i_dim;
+              const uint8_t* r3 = src_u8 + (d_ch + 3) * i_dim;
+              for (size_t s = s_begin; s < s_end; ++s) {
+                uint8_t* out =
+                    dst_u8 + (d_base_offset + s * base_slice_stride + dg) * 16;
+                const size_t s_ch = s * 4;
+                if (s_ch + 3 < i_dim) {
+                  for (size_t k = 0; k < 4; ++k) {
+                    const size_t col = s_ch + k;
+                    out[k * 4 + 0] = r0[col] ^ 0x80u;
+                    out[k * 4 + 1] = r1[col] ^ 0x80u;
+                    out[k * 4 + 2] = r2[col] ^ 0x80u;
+                    out[k * 4 + 3] = r3[col] ^ 0x80u;
+                  }
+                } else {
+                  for (size_t k = 0; k < 4; ++k) {
+                    const size_t col = s_ch + k;
+                    const bool in_i = col < i_dim;
+                    out[k * 4 + 0] = in_i
+                                         ? static_cast<uint8_t>(r0[col] ^ 0x80u)
+                                         : static_cast<uint8_t>(0x80u);
+                    out[k * 4 + 1] = in_i
+                                         ? static_cast<uint8_t>(r1[col] ^ 0x80u)
+                                         : static_cast<uint8_t>(0x80u);
+                    out[k * 4 + 2] = in_i
+                                         ? static_cast<uint8_t>(r2[col] ^ 0x80u)
+                                         : static_cast<uint8_t>(0x80u);
+                    out[k * 4 + 3] = in_i
+                                         ? static_cast<uint8_t>(r3[col] ^ 0x80u)
+                                         : static_cast<uint8_t>(0x80u);
+                  }
+                }
+              }
+            } else {
+              for (size_t s = s_begin; s < s_end; ++s) {
+                uint8_t* out =
+                    dst_u8 + (d_base_offset + s * base_slice_stride + dg) * 16;
+                const size_t s_ch = s * 4;
+                for (size_t k = 0; k < 4; ++k) {
+                  const size_t col = s_ch + k;
+                  for (size_t oc = 0; oc < 4; ++oc) {
+                    const size_t row = d_ch + oc;
+                    out[k * 4 + oc] =
+                        (row < o_dim && col < i_dim)
+                            ? static_cast<uint8_t>(src_u8[row * i_dim + col] ^
+                                                   0x80u)
+                            : static_cast<uint8_t>(0x80u);
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      /*max_threads=*/16);
+  return true;
 }
 
 MlDriftDummyWeightCreator::MlDriftDummyWeightCreator(
@@ -169,6 +411,51 @@ MlDriftDummyWeightCreator::CreateFcWeights(
   auto desc =
       GetFullyConnectedWeightsDesc(model_builder_, *mld_data_type, *mld_shape);
 
+  auto is_embedding_weight = [&]() {
+    if (t_info.name == "model.embed_tokens.weight" ||
+        t_info.name == "token_embd.weight") {
+      return true;
+    }
+    for (const std::weak_ptr<graph::Operation>& weak_op : t_info.consumers) {
+      if (std::shared_ptr<graph::Operation> consumer = weak_op.lock();
+          consumer != nullptr && consumer->GetName() == "EmbeddingLookup") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if constexpr (std::is_same_v<T, int8_t>) {
+    if (*mld_data_type == ml_drift::DataType::kInt8 &&
+        t_info.type == Type::kI8 && !weights_data.empty() &&
+        desc.type == ml_drift::DataType::kUint8) {
+      const size_t elements_count = static_cast<size_t>(
+          ml_drift::GetTotalElementsCountForLayout(desc, *mld_shape));
+      const size_t data_size =
+          (elements_count *
+               static_cast<size_t>(ml_drift::SizeInBitsOf(desc.type)) +
+           7) /
+          8;
+      ml_drift::TensorDescriptor weights_td =
+          CreatePackedWeightsTensorDescriptor(desc, *mld_shape, elements_count,
+                                              is_embedding_weight());
+      const size_t mld_mem_size = weights_td.GetMemorySizeInBytes();
+      std::vector<uint8_t> packed(std::max(data_size, mld_mem_size), 0);
+      if (TryRearrangeInt8AsUint8Direct(
+              weights_data, *mld_shape, desc,
+              absl::MakeSpan(packed).first(data_size))) {
+        packed.resize(mld_mem_size);
+        weights_td.SetData(std::move(packed));
+        if (out_descriptor != nullptr) {
+          *out_descriptor = std::move(weights_td);
+          return model_builder_->AddConstantTensor(
+              CopyDescriptorWithoutData(*out_descriptor));
+        }
+        return model_builder_->AddConstantTensor(std::move(weights_td));
+      }
+    }
+  }
+
   auto create_and_rearrange = [&](auto& weights)
       -> absl::StatusOr<ml_drift::GpuModelBuilder::TensorHandle> {
     weights.shape = *mld_shape;
@@ -176,119 +463,118 @@ MlDriftDummyWeightCreator::CreateFcWeights(
     const size_t num_elements = weights.shape.DimensionsProduct();
     const size_t padded_num_elements =
         num_elements + XNN_EXTRA_BYTES / sizeof(WeightsDataType);
-    if (weights_data.empty()) {
-      weights.data.resize(padded_num_elements);
-      if constexpr (std::is_floating_point_v<WeightsDataType>) {
-        // std::sin is too slow for dummy data generation.
-        int i = 0;
-        std::generate(
-            weights.data.begin(), weights.data.begin() + num_elements, [&i]() {
-              return static_cast<WeightsDataType>(i++ % 100 - 50) * 0.1f;
-            });
-      } else {
-        std::iota(weights.data.begin(), weights.data.begin() + num_elements, 0);
-      }
-      std::fill(weights.data.begin() + num_elements, weights.data.end(),
-                static_cast<WeightsDataType>(0));
-    } else {
-      if constexpr (std::is_same_v<T, int8_t>) {
-        if (t_info.type == Type::kI4) {
-          weights.data.resize(padded_num_elements, 0);
-          const uint8_t* u8_packed =
-              reinterpret_cast<const uint8_t*>(weights_data.data());
-          for (size_t i = 0; i < num_elements; ++i) {
-            size_t byte_idx = i / 2;
-            if (byte_idx < weights_data.size()) {
-              size_t bit_shift = (i % 2) * 4;
-              int8_t q = (u8_packed[byte_idx] >> bit_shift) & 0x0F;
-              if (q & 0x08) {
-                q |= 0xF0;  // Sign extend
-              }
-              weights.data[i] = q;
-            }
-          }
-        } else if (t_info.type == Type::kI2) {
-          weights.data.resize(padded_num_elements, 0);
-          const uint8_t* u8_packed =
-              reinterpret_cast<const uint8_t*>(weights_data.data());
-          for (size_t i = 0; i < num_elements; ++i) {
-            size_t byte_idx = i / 4;
-            if (byte_idx < weights_data.size()) {
-              size_t bit_shift = (i % 4) * 2;
-              int8_t q = (u8_packed[byte_idx] >> bit_shift) & 0x03;
-              if (q & 0x02) {
-                q |= 0xFC;  // Sign extend
-              }
-              weights.data[i] = q;
-            }
-          }
-        } else {
-          weights.data.resize(weights_data.size());
-          for (size_t i = 0; i < weights_data.size(); ++i) {
-            weights.data[i] = weights_data[i];
-          }
-          weights.data.resize(padded_num_elements,
-                              static_cast<WeightsDataType>(0));
-        }
-      } else {
-        weights.data.resize(weights_data.size());
-        for (size_t i = 0; i < weights_data.size(); ++i) {
-          weights.data[i] = weights_data[i];
-        }
-        weights.data.resize(padded_num_elements,
-                            static_cast<WeightsDataType>(0));
-      }
-    }
-
     const size_t elements_count = static_cast<size_t>(
-        ml_drift::GetTotalElementsCountForLayout(desc, weights.shape));
+        ml_drift::GetTotalElementsCountForLayout(desc, *mld_shape));
     const size_t data_size =
         (elements_count *
              static_cast<size_t>(ml_drift::SizeInBitsOf(desc.type)) +
          7) /
         8;
-    std::unique_ptr<uint8_t, decltype(&std::free)> data_ptr(
-        static_cast<uint8_t*>(std::malloc(data_size)), &std::free);
-    if (!data_ptr) {
-      return absl::ResourceExhaustedError("Failed to allocate memory.");
-    }
-    absl::Span<uint8_t> data(data_ptr.get(), data_size);
-    if constexpr (std::is_same_v<WeightsDataType, int8_t>) {
-      if (desc.type == ml_drift::DataType::kUint4 ||
-          desc.type == ml_drift::DataType::kInt4) {
-        RearrangeWeightsInt8AsUint4(weights, desc, data, 8, 8u);
-      } else if (desc.type == ml_drift::DataType::kUint2 ||
-                 desc.type == ml_drift::DataType::kInt2) {
-        RearrangeWeightsInt8AsUint2(weights, desc, data, 2, 2u);
-      } else {
-        RearrangeWeightsInt8AsUint8(weights, desc, data, 128, 128u);
-      }
-    } else {
-      RearrangeWeights(weights, desc, data);
-    }
+    ml_drift::TensorDescriptor weights_td = CreatePackedWeightsTensorDescriptor(
+        desc, weights.shape, elements_count, is_embedding_weight());
+    const size_t mld_mem_size = weights_td.GetMemorySizeInBytes();
+    std::vector<uint8_t> packed(std::max(data_size, mld_mem_size), 0);
+    absl::Span<uint8_t> data = absl::MakeSpan(packed).first(data_size);
 
-    bool is_embedding = (t_info.name == "model.embed_tokens.weight" ||
-                         t_info.name == "token_embd.weight");
-    if (!is_embedding) {
-      for (const std::weak_ptr<graph::Operation>& weak_op : t_info.consumers) {
-        if (std::shared_ptr<graph::Operation> consumer = weak_op.lock();
-            consumer != nullptr && consumer->GetName() == "EmbeddingLookup") {
-          is_embedding = true;
-          break;
+    bool packed_directly = false;
+    if constexpr (std::is_same_v<T, int8_t>) {
+      if constexpr (std::is_same_v<WeightsDataType, int8_t>) {
+        if (!weights_data.empty() && t_info.type == Type::kI8 &&
+            weights_data.size() >= num_elements &&
+            (desc.type == ml_drift::DataType::kUint8 ||
+             desc.type == ml_drift::DataType::kInt8)) {
+          packed_directly = TryDirectRearrangeInt8AsUint8I4O4(
+              weights_data, *mld_shape, desc, data);
         }
       }
     }
-    ml_drift::TensorDescriptor weights_td = CreatePackedWeightsTensorDescriptor(
-        desc, weights.shape, elements_count, is_embedding);
-    const size_t mld_mem_size = weights_td.GetMemorySizeInBytes();
-    if (mld_mem_size > data_size) {
-      std::vector<uint8_t> safe_data(mld_mem_size, 0);
-      std::memcpy(safe_data.data(), data_ptr.get(), data_size);
-      weights_td.UploadDataRaw<uint8_t>(safe_data);
-    } else {
-      absl::Span<const uint8_t> upload_span(data_ptr.get(), mld_mem_size);
-      weights_td.UploadDataRaw<uint8_t>(upload_span);
+
+    if (!packed_directly) {
+      if (weights_data.empty()) {
+        weights.data.resize(padded_num_elements);
+        if constexpr (std::is_floating_point_v<WeightsDataType>) {
+          // std::sin is too slow for dummy data generation.
+          int i = 0;
+          std::generate(weights.data.begin(),
+                        weights.data.begin() + num_elements, [&i]() {
+                          return static_cast<WeightsDataType>(i++ % 100 - 50) *
+                                 0.1f;
+                        });
+        } else {
+          std::iota(weights.data.begin(), weights.data.begin() + num_elements,
+                    0);
+        }
+        std::fill(weights.data.begin() + num_elements, weights.data.end(),
+                  static_cast<WeightsDataType>(0));
+      } else {
+        bool unpacked_subbyte = false;
+        if constexpr (std::is_same_v<T, int8_t>) {
+          if (t_info.type == Type::kI4) {
+            unpacked_subbyte = true;
+            weights.data.resize(padded_num_elements, 0);
+            for (size_t i = 0; i < num_elements; ++i) {
+              size_t byte_idx = i / 2;
+              if (byte_idx < weights_data.size()) {
+                size_t bit_shift = (i % 2) * 4;
+                int8_t q = (static_cast<uint8_t>(weights_data[byte_idx]) >>
+                            bit_shift) &
+                           0x0F;
+                if (q & 0x08) {
+                  q |= 0xF0;  // Sign extend
+                }
+                weights.data[i] = q;
+              }
+            }
+          } else if (t_info.type == Type::kI2) {
+            unpacked_subbyte = true;
+            weights.data.resize(padded_num_elements, 0);
+            for (size_t i = 0; i < num_elements; ++i) {
+              size_t byte_idx = i / 4;
+              if (byte_idx < weights_data.size()) {
+                size_t bit_shift = (i % 4) * 2;
+                int8_t q = (static_cast<uint8_t>(weights_data[byte_idx]) >>
+                            bit_shift) &
+                           0x03;
+                if (q & 0x02) {
+                  q |= 0xFC;  // Sign extend
+                }
+                weights.data[i] = q;
+              }
+            }
+          }
+        }
+        if (!unpacked_subbyte) {
+          weights.data.resize(padded_num_elements,
+                              static_cast<WeightsDataType>(0));
+          const size_t copy_elems =
+              std::min(weights_data.size(), padded_num_elements);
+          if constexpr (std::is_same_v<T, WeightsDataType>) {
+            std::memcpy(weights.data.data(), weights_data.data(),
+                        copy_elems * sizeof(WeightsDataType));
+          } else {
+            std::copy_n(weights_data.data(), copy_elems, weights.data.data());
+          }
+        }
+      }
+
+      if constexpr (std::is_same_v<WeightsDataType, int8_t>) {
+        if (desc.type == ml_drift::DataType::kUint4 ||
+            desc.type == ml_drift::DataType::kInt4) {
+          RearrangeWeightsInt8AsUint4(weights, desc, data, 8, 8u);
+        } else if (desc.type == ml_drift::DataType::kUint2 ||
+                   desc.type == ml_drift::DataType::kInt2) {
+          RearrangeWeightsInt8AsUint2(weights, desc, data, 2, 2u);
+        } else {
+          RearrangeWeightsInt8AsUint8(weights, desc, data, 128, 128u);
+        }
+      } else {
+        RearrangeWeights(weights, desc, data);
+      }
     }
+    weights.data.clear();
+    weights.data.shrink_to_fit();
+    packed.resize(mld_mem_size);
+    weights_td.SetData(std::move(packed));
 
     if (out_descriptor != nullptr) {
       *out_descriptor = std::move(weights_td);

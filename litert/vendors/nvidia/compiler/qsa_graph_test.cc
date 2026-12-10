@@ -19,12 +19,15 @@
 // step with every state in place (as LiteRT-LM binds it), against the host
 // references of trtllm/qsa_reference.h: decode steps across block boundaries, a
 // verify step, right-padded prefill chunks, and state outputs in buffers of
-// their own.
+// their own; and the same block over INT8 KV caches, which a plugin writes
+// the steps' rows into, in place too, and the attention reads as they are.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -40,11 +43,14 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/qsa_reference.h"
+#include "litert/vendors/nvidia/trtllm/qsa_sparse_attention.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 
 namespace {
 
@@ -65,6 +71,11 @@ constexpr int kBlocks = kCacheLen / 4;
 constexpr int kTopk = 8;
 constexpr float kIndexScale = 0.125f;
 constexpr float kAttentionScale = 0.08838834764f;
+// The scales of the KV caches where the block holds them as INT8 tensors
+// (symmetric, per tensor): a key is kKeyScale times its byte, a value
+// kValueScale times its.
+constexpr float kKeyScale = 0.0109f;
+constexpr float kValueScale = 0.0173f;
 
 class Random {
  public:
@@ -117,16 +128,87 @@ std::vector<T> FromBytes(const std::vector<uint8_t>& bytes) {
   std::memcpy(values.data(), bytes.data(), bytes.size());
   return values;
 }
+// The reals the bytes of an INT8 cache stand for.
+std::vector<float> Reals(const std::vector<int8_t>& bytes, float scale) {
+  std::vector<float> reals(bytes.size());
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    reals[i] = static_cast<float>(bytes[i]) * scale;
+  }
+  return reals;
+}
+// A real in steps of `scale`, within INT8's range.
+float Steps(float value, float scale) {
+  return std::min(127.0f, std::max(-128.0f, value / scale));
+}
+
+// Restores an environment variable on scope exit.
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, const char* value) : name_(name) {
+    if (const char* previous = std::getenv(name); previous != nullptr) {
+      had_previous_ = true;
+      previous_ = previous;
+    }
+    if (value == nullptr) {
+      unsetenv(name);
+    } else {
+      setenv(name, value, 1);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had_previous_) {
+      setenv(name_.c_str(), previous_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  bool had_previous_ = false;
+  std::string previous_;
+};
+
+// Overrides LITERT_NVIDIA_QSA_INT8_DECODE_ROW for tests and restores
+// environment lookup on scope exit.
+class ScopedQsaInt8DecodeRow {
+ public:
+  explicit ScopedQsaInt8DecodeRow(int32_t enabled) {
+    LiteRtNvidiaSetQsaInt8DecodeRow(enabled);
+  }
+  ~ScopedQsaInt8DecodeRow() { LiteRtNvidiaSetQsaInt8DecodeRow(-1); }
+  ScopedQsaInt8DecodeRow(const ScopedQsaInt8DecodeRow&) = delete;
+  ScopedQsaInt8DecodeRow& operator=(const ScopedQsaInt8DecodeRow&) = delete;
+};
+
+// Transposes an INT8 value cache from [H, L, D] rows to [H, D, L] columns.
+std::vector<int8_t> RowsToColumns(const std::vector<int8_t>& rows) {
+  std::vector<int8_t> columns(rows.size());
+  for (int h = 0; h < kKvHeads; ++h) {
+    for (int l = 0; l < kCacheLen; ++l) {
+      for (int d = 0; d < kDepth; ++d) {
+        const size_t row =
+            (static_cast<size_t>(h) * kCacheLen + l) * kDepth + d;
+        const size_t col =
+            (static_cast<size_t>(h) * kDepth + d) * kCacheLen + l;
+        columns[col] = rows[row];
+      }
+    }
+  }
+  return columns;
+}
 
 // The block's graph for steps of `tokens` rows. Inputs, in order: q_idx,
 // k_idx_new, ring, pool, start_pos, mask, q, k, v, params, k cache, v cache,
 // k start, v start. Outputs: attention, topk, ring', pool', k cache',
-// v cache'.
+// v cache'. The KV caches are FLOAT32 tensors, or with `int8` INT8 ones of
+// kKeyScale and kValueScale.
 struct BlockGraph {
   Graph graph;
+  bool int8_caches;
   std::vector<float> norm, cos, sin;
 
-  explicit BlockGraph(int tokens) {
+  explicit BlockGraph(int tokens, bool int8 = false) : int8_caches(int8) {
     Random random(1234);
     norm = random.Values(kIndexDim, 0.4f);
     for (auto& w : norm) w += 1.0f;
@@ -142,6 +224,9 @@ struct BlockGraph {
     }
     const auto f32 = kLiteRtElementTypeFloat32;
     const auto i32 = kLiteRtElementTypeInt32;
+    const auto cache_type = int8 ? kLiteRtElementTypeInt8 : f32;
+    const float k_scale = int8 ? kKeyScale : 0.0f;  // 0: not quantized
+    const float v_scale = int8 ? kValueScale : 0.0f;
     auto& q_idx =
         graph.Input("q_idx", f32, {1, tokens, kIndexHeads, kIndexDim});
     auto& k_idx = graph.Input("k_idx_new", f32, {1, tokens, kIndexDim});
@@ -155,10 +240,10 @@ struct BlockGraph {
     auto& k = graph.Input("k", f32, {1, kKvHeads, tokens, kDepth});
     auto& v = graph.Input("v", f32, {1, kKvHeads, tokens, kDepth});
     auto& params = graph.Input("param_tensor", i32, {1, 1, 1, 7});
-    auto& k_cache =
-        graph.Input("kv_cache_k_0", f32, {1, kKvHeads, kCacheLen, kDepth});
-    auto& v_cache =
-        graph.Input("kv_cache_v_0", f32, {1, kKvHeads, kDepth, kCacheLen});
+    auto& k_cache = graph.Input("kv_cache_k_0", cache_type,
+                                {1, kKvHeads, kCacheLen, kDepth}, k_scale);
+    auto& v_cache = graph.Input("kv_cache_v_0", cache_type,
+                                {1, kKvHeads, kDepth, kCacheLen}, v_scale);
     auto& k_start = graph.Input("k_start", i32, {4});
     auto& v_start = graph.Input("v_start", i32, {4});
 
@@ -181,10 +266,10 @@ struct BlockGraph {
         {&q_idx, &k_idx, &ring, &pool, &norm_t, &cos_t, &sin_t, &start, &mask},
         {&topk, &ring_out, &pool_out});
 
-    auto& k_out =
-        graph.Tensor("kv_cache_k_0_out", f32, {1, kKvHeads, kCacheLen, kDepth});
-    auto& v_out =
-        graph.Tensor("kv_cache_v_0_out", f32, {1, kKvHeads, kDepth, kCacheLen});
+    auto& k_out = graph.Tensor("kv_cache_k_0_out", cache_type,
+                               {1, kKvHeads, kCacheLen, kDepth}, k_scale);
+    auto& v_out = graph.Tensor("kv_cache_v_0_out", cache_type,
+                               {1, kKvHeads, kDepth, kCacheLen}, v_scale);
     graph.Composite("odml.cache_update",
                     [](flexbuffers::Builder* attributes) {
                       attributes->Int("cache_size", kCacheLen);
@@ -222,7 +307,8 @@ struct BlockGraph {
 };
 
 // The engine of a block graph with a device buffer per input and output; the
-// state outputs share their inputs' buffers when `in_place`.
+// outputs of the states that plugins update (the indexer's ring and pool,
+// INT8 caches) share their inputs' buffers when `in_place`.
 class Session {
  public:
   void Build(BlockGraph* block, int tokens, bool in_place) {
@@ -248,7 +334,9 @@ class Session {
     context_.reset(engine_->createExecutionContext());
     ASSERT_NE(context_, nullptr);
     const size_t f = 4;  // FLOAT32 boundary
-    const size_t cache = static_cast<size_t>(kKvHeads) * kCacheLen * kDepth * 2;
+    // The engine holds a FLOAT32 cache as FP16, an INT8 one as its bytes.
+    const size_t cache = static_cast<size_t>(kKvHeads) * kCacheLen * kDepth *
+                         (block->int8_caches ? 1 : 2);
     input_bytes_ = {static_cast<size_t>(tokens) * kIndexHeads * kIndexDim * f,
                     static_cast<size_t>(tokens) * kIndexDim * f,
                     4 * kIndexDim * f,
@@ -278,10 +366,14 @@ class Session {
       ASSERT_TRUE(
           context_->setTensorAddress(input_names_[i].c_str(), inputs_[i]));
     }
-    // The KV caches always share their buffers (the engine aliases them);
-    // the indexer's state when `in_place`.
-    outputs_[4] = inputs_[10];
-    outputs_[5] = inputs_[11];
+    // The float KV caches always share their buffers (the engine aliases
+    // them). INT8 ones, which a plugin writes, and the indexer's state share
+    // theirs when `in_place`, as the runtime binds the outputs that the
+    // builder marks as updated in place (CheckLowered).
+    if (!block->int8_caches || in_place) {
+      outputs_[4] = inputs_[10];
+      outputs_[5] = inputs_[11];
+    }
     if (in_place) {
       outputs_[2] = inputs_[2];
       outputs_[3] = inputs_[3];
@@ -327,6 +419,7 @@ class Session {
   }
   const nvinfer1::ICudaEngine& engine() const { return *engine_; }
   const std::vector<std::string>& input_names() const { return input_names_; }
+  const std::vector<std::string>& output_names() const { return output_names_; }
 
  private:
   int tokens_ = 0;
@@ -342,15 +435,56 @@ class Session {
 };
 
 // The block's state on the host, as the engine holds it: FP32 ring and pool,
-// FP16 caches with the values as rows [H][L][D].
+// and FP16 caches with the values as rows [H][L][D] (k, v) or, for a block
+// over INT8 caches, their bytes (k8, v8) — values as rows [H][L][D] by default
+// or as columns [H][D][L] when LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS=0.
 struct State {
   std::vector<float> ring, pool, k, v;
+  std::vector<int8_t> k8, v8;
 };
+
+// The INT8 caches after a step wrote the `tokens` rows `k` and `v` at
+// `start`: the rows in steps of the caches' scales and kept in range, to
+// within a step (the cache write's own tests hold its rounding), every other
+// byte as it was. `state` takes the engine's bytes.
+void CheckInt8Caches(Session& session, State& state,
+                     const std::vector<float>& k, const std::vector<float>& v,
+                     int tokens, int start, bool value_columns = false) {
+  const auto k_cache = FromBytes<int8_t>(session.Output(4));
+  const auto v_cache = FromBytes<int8_t>(session.Output(5));
+  ASSERT_EQ(k_cache.size(), state.k8.size());
+  ASSERT_EQ(v_cache.size(), state.v8.size());
+  std::vector<int8_t> k_rest = k_cache;
+  std::vector<int8_t> v_rest = v_cache;
+  for (int h = 0; h < kKvHeads; ++h) {
+    for (int t = 0; t < tokens; ++t) {
+      for (int d = 0; d < kDepth; ++d) {
+        const size_t row =
+            (static_cast<size_t>(h) * kCacheLen + start + t) * kDepth + d;
+        const size_t column =
+            (static_cast<size_t>(h) * kDepth + d) * kCacheLen + start + t;
+        const size_t value_index = value_columns ? column : row;
+        const size_t from = (static_cast<size_t>(h) * tokens + t) * kDepth + d;
+        ASSERT_NEAR(k_cache[row], Steps(k[from], kKeyScale), 1.0f)
+            << "key " << row;
+        ASSERT_NEAR(v_cache[value_index], Steps(v[from], kValueScale), 1.0f)
+            << "value " << value_index;
+        k_rest[row] = state.k8[row];
+        v_rest[value_index] = state.v8[value_index];
+      }
+    }
+  }
+  ASSERT_TRUE(k_rest == state.k8) << "keys of other rows changed";
+  ASSERT_TRUE(v_rest == state.v8) << "values of other rows changed";
+  state.k8 = k_cache;
+  state.v8 = v_cache;
+}
 
 // One step of `tokens` rows at `start` of which the first `valid` are real,
 // run on the engine and the references, compared, the state carried on.
 void Step(Session& session, BlockGraph& block, State& state, int tokens,
-          int start, int valid, uint32_t seed) {
+          int start, int valid, uint32_t seed,
+          bool int8_value_columns = false) {
   SCOPED_TRACE(::testing::Message() << "tokens=" << tokens << " start=" << start
                                     << " valid=" << valid);
   Random random(seed);
@@ -377,8 +511,13 @@ void Step(Session& session, BlockGraph& block, State& state, int tokens,
   session.SetInput(8, v);
   session.SetInput(9,
                    std::vector<int32_t>{start, start + tokens, 0, 0, 0, 0, 0});
-  session.SetInput(10, HalfBits(state.k));
-  session.SetInput(11, HalfBits(state.v));
+  if (block.int8_caches) {
+    session.SetInput(10, state.k8);
+    session.SetInput(11, state.v8);
+  } else {
+    session.SetInput(10, HalfBits(state.k));
+    session.SetInput(11, HalfBits(state.v));
+  }
   session.SetInput(12, std::vector<int32_t>{0, 0, start, 0});
   session.SetInput(13, std::vector<int32_t>{0, 0, 0, start});
   ASSERT_NO_FATAL_FAILURE(session.Run());
@@ -422,24 +561,38 @@ void Step(Session& session, BlockGraph& block, State& state, int tokens,
   state.ring = ring;
   state.pool = pool;
 
-  // The caches: the step's rows written at start (FP16 of the BF16 values).
-  const auto k_held = AsHalf(AsBf16(k));
-  const auto v_held = AsHalf(AsBf16(v));
-  for (int h = 0; h < kKvHeads; ++h) {
-    for (int t = 0; t < tokens; ++t) {
-      for (int d = 0; d < kDepth; ++d) {
-        const size_t row =
-            (static_cast<size_t>(h) * kCacheLen + start + t) * kDepth + d;
-        const size_t from = (static_cast<size_t>(h) * tokens + t) * kDepth + d;
-        state.k[row] = k_held[from];
-        state.v[row] = v_held[from];
+  // The caches: the step's rows written at start (FP16 of the BF16 values,
+  // or those values quantized into INT8 caches), and the reals the attention
+  // then reads.
+  std::vector<float> keys, values;
+  if (block.int8_caches) {
+    ASSERT_NO_FATAL_FAILURE(CheckInt8Caches(session, state, AsBf16(k),
+                                            AsBf16(v), tokens, start,
+                                            int8_value_columns));
+    keys = Reals(state.k8, kKeyScale);
+    values = Reals(state.v8, kValueScale);
+  } else {
+    const auto k_held = AsHalf(AsBf16(k));
+    const auto v_held = AsHalf(AsBf16(v));
+    for (int h = 0; h < kKvHeads; ++h) {
+      for (int t = 0; t < tokens; ++t) {
+        for (int d = 0; d < kDepth; ++d) {
+          const size_t row =
+              (static_cast<size_t>(h) * kCacheLen + start + t) * kDepth + d;
+          const size_t from =
+              (static_cast<size_t>(h) * tokens + t) * kDepth + d;
+          state.k[row] = k_held[from];
+          state.v[row] = v_held[from];
+        }
       }
     }
+    const auto k_cache = FromHalfBytes(session.Output(4));
+    const auto v_cache = FromHalfBytes(session.Output(5));
+    ASSERT_EQ(k_cache, state.k);
+    ASSERT_EQ(v_cache, state.v);
+    keys = state.k;
+    values = state.v;
   }
-  const auto k_cache = FromHalfBytes(session.Output(4));
-  const auto v_cache = FromHalfBytes(session.Output(5));
-  ASSERT_EQ(k_cache, state.k);
-  ASSERT_EQ(v_cache, state.v);
 
   // The attention over the engine's selection.
   ref::AttentionShape attention;
@@ -450,8 +603,9 @@ void Step(Session& session, BlockGraph& block, State& state, int tokens,
   attention.cache_len = kCacheLen;
   attention.block_topk = kTopk;
   attention.scale = kAttentionScale;
+  attention.value_columns = block.int8_caches && int8_value_columns;
   const auto want = ref::SparseAttention(
-      attention, AsBf16(q), state.k, state.v, topk,
+      attention, AsBf16(q), keys, values, topk,
       [&](int row, int token) { return mask[row * kCacheLen + token] != 0; });
   const auto got = FromBytes<float>(session.Output(0));
   ASSERT_EQ(got.size(), want.size());
@@ -470,20 +624,59 @@ State RandomState(uint32_t seed) {
       AsHalf(random.Values(static_cast<size_t>(kKvHeads) * kCacheLen * kDepth));
   state.v =
       AsHalf(random.Values(static_cast<size_t>(kKvHeads) * kCacheLen * kDepth));
+  // The caches of a block over INT8 ones: bytes of the whole range.
+  for (auto* cache : {&state.k8, &state.v8}) {
+    for (float value : random.Values(state.k.size())) {
+      cache->push_back(static_cast<int8_t>(std::floor(value * 128.0f)));
+    }
+  }
   return state;
 }
 
-void CheckLowered(const Session& session) {
+void CheckLowered(const Session& session, bool int8_caches = false,
+                  bool int8_value_columns = false) {
   EXPECT_TRUE(session.LayersMention("cuda_qsa_indexer"));
   EXPECT_TRUE(session.LayersMention("cuda_qsa_attention"));
-  // The value cache is held as rows [1, H, L, D], and the composites leave
-  // no top-k of their decompositions behind.
-  const nvinfer1::Dims value =
-      session.engine().getTensorShape(session.input_names()[11].c_str());
+  // The value cache is held as rows [1, H, L, D] by default (or as the model's
+  // [1, H, D, L] columns when INT8 value rows are disabled), and the composites
+  // leave no top-k of their decompositions behind.
+  const bool value_columns = int8_caches && int8_value_columns;
+  const char* value_name = session.input_names()[11].c_str();
+  const nvinfer1::Dims value = session.engine().getTensorShape(value_name);
   ASSERT_EQ(value.nbDims, 4);
-  EXPECT_EQ(value.d[2], kCacheLen);
-  EXPECT_EQ(value.d[3], kDepth);
+  EXPECT_EQ(value.d[2], value_columns ? kDepth : kCacheLen);
+  EXPECT_EQ(value.d[3], value_columns ? kCacheLen : kDepth);
+  EXPECT_EQ(litert::nvidia::IsTransposedValueCacheTensor(value_name),
+            !value_columns)
+      << value_name;
+  if (int8_caches) {
+    EXPECT_EQ(session.engine().getTensorDataType(value_name),
+              nvinfer1::DataType::kINT8);
+    EXPECT_TRUE(session.LayersMention("int8_cache_write"));
+  }
   EXPECT_FALSE(session.LayersMention("TopK"));
+  // The outputs that a plugin writes over an input name that input for the
+  // runtime: the ring and the pool (inputs 2 and 3), and INT8 caches (inputs
+  // 10 and 11), which the engine does not alias. Float caches are the
+  // engine's own aliases and carry no mark, nor do the block's results.
+  // A transposed INT8 value cache output carries both the layout suffix and
+  // the in-place mark.
+  const auto& outputs = session.output_names();
+  ASSERT_EQ(outputs.size(), 6u);
+  EXPECT_EQ(litert::nvidia::IsTransposedValueCacheTensor(outputs[5]),
+            !value_columns)
+      << outputs[5];
+  const int marks[6] = {
+      -1, -1, 2, 3, int8_caches ? 10 : -1, int8_caches ? 11 : -1};
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(outputs[i]), marks[i])
+        << outputs[i];
+    if (marks[i] >= 0) {
+      EXPECT_EQ(session.engine().getAliasedInputTensor(outputs[i].c_str()),
+                nullptr)
+          << outputs[i];
+    }
+  }
 }
 
 TEST(QsaGraphTest, DecodeStepsAcrossBlockBoundaries) {
@@ -523,6 +716,434 @@ TEST(QsaGraphTest, RightPaddedPrefillChunks) {
   ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 0, 16, 6));
   ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 16, 16, 7));
   ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 32, 13, 8));
+}
+
+// The block over INT8 KV caches, as a model that quantizes them holds it:
+// the cache write plugin puts the step's rows into the caches and the
+// attention reads the updated caches as they are. No engine aliases a cache
+// a plugin writes: the runtime binds each cache's output to its input's
+// buffer, and the plugin writes the rows there.
+TEST(QsaGraphTest, Int8CachesDecodeStepsAcrossBlockBoundaries) {
+  BlockGraph block(/*tokens=*/1, /*int8=*/true);
+  Session session;
+  ASSERT_NO_FATAL_FAILURE(session.Build(&block, 1, /*in_place=*/true));
+  CheckLowered(session, /*int8_caches=*/true);
+  State state = RandomState(11);
+  for (int start = 101; start <= 110; ++start) {
+    ASSERT_NO_FATAL_FAILURE(
+        Step(session, block, state, 1, start, 1, 300 + start));
+  }
+}
+
+// A verify step, with the states in place and in output buffers of their
+// own (the plugin then copies a cache before it writes the rows).
+TEST(QsaGraphTest, Int8CachesVerifyStepAndStateInBuffersOfItsOwn) {
+  BlockGraph block(/*tokens=*/4, /*int8=*/true);
+  for (bool in_place : {true, false}) {
+    SCOPED_TRACE(in_place ? "in place" : "buffers of its own");
+    Session session;
+    ASSERT_NO_FATAL_FAILURE(session.Build(&block, 4, in_place));
+    CheckLowered(session, /*int8_caches=*/true);
+    State state = RandomState(12);
+    ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 61, 4, 13));
+    ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 65, 4, 14));
+  }
+}
+
+TEST(QsaGraphTest, Int8CachesRightPaddedPrefillChunks) {
+  BlockGraph block(/*tokens=*/16, /*int8=*/true);
+  Session session;
+  ASSERT_NO_FATAL_FAILURE(session.Build(&block, 16, /*in_place=*/true));
+  CheckLowered(session, /*int8_caches=*/true);
+  State state = RandomState(15);
+  std::fill(state.ring.begin(), state.ring.end(), 0.0f);
+  ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 0, 16, 16));
+  ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 16, 16, 17));
+  ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 16, 32, 13, 18));
+}
+
+// Holding INT8 value caches as rows [1, H, L, D] changes only the physical
+// cache layout: every output is bit-for-bit identical to holding them as
+// columns (LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS=0), and the written
+// value cache bytes are the exact transpose of the column layout.
+TEST(QsaGraphTest, Int8CachesRowsMatchColumnsBitForBit) {
+  struct Scenario {
+    int tokens;
+    bool in_place;
+    uint32_t state_seed;
+    std::vector<std::pair<int, int>> steps;  // (start, valid)
+  };
+  const std::vector<Scenario> scenarios = {
+      {1, true, 21, {{101, 1}, {102, 1}, {103, 1}, {104, 1}, {105, 1}}},
+      {4, false, 22, {{61, 4}, {65, 4}}},
+      {16, true, 23, {{0, 16}, {16, 16}, {32, 13}}},
+  };
+  for (const Scenario& scenario : scenarios) {
+    SCOPED_TRACE(::testing::Message() << "tokens=" << scenario.tokens
+                                      << " in_place=" << scenario.in_place);
+    BlockGraph block(scenario.tokens, /*int8=*/true);
+    Session rows_session;
+    {
+      ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", nullptr);
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
+      ASSERT_NO_FATAL_FAILURE(
+          rows_session.Build(&block, scenario.tokens, scenario.in_place));
+    }
+    CheckLowered(rows_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    Session cols_session;
+    {
+      ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0");
+      ASSERT_NO_FATAL_FAILURE(
+          cols_session.Build(&block, scenario.tokens, scenario.in_place));
+    }
+    CheckLowered(cols_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/true);
+
+    State rows_state = RandomState(scenario.state_seed);
+    if (scenario.tokens == 16) {
+      std::fill(rows_state.ring.begin(), rows_state.ring.end(), 0.0f);
+    }
+    State cols_state = rows_state;
+    cols_state.v8 = RowsToColumns(rows_state.v8);
+    uint32_t step_seed = 400 + scenario.state_seed * 10;
+    for (const auto& [start, valid] : scenario.steps) {
+      ++step_seed;
+      ASSERT_NO_FATAL_FAILURE(Step(rows_session, block, rows_state,
+                                   scenario.tokens, start, valid, step_seed,
+                                   /*int8_value_columns=*/false));
+      ASSERT_NO_FATAL_FAILURE(Step(cols_session, block, cols_state,
+                                   scenario.tokens, start, valid, step_seed,
+                                   /*int8_value_columns=*/true));
+      for (int out = 0; out < 5; ++out) {
+        EXPECT_EQ(rows_session.Output(out), cols_session.Output(out))
+            << "output " << out << " start " << start;
+      }
+      EXPECT_EQ(RowsToColumns(rows_state.v8), cols_state.v8)
+          << "value cache start " << start;
+    }
+  }
+}
+
+// LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT=native keeps INT8 value caches as
+// columns, and a read-only consumer (such as a drafter sharing a producer's
+// transposed INT8 value cache via LiteRtNvidiaReadOnlyValueCacheOptions) reads
+// the transposed buffer with bit-identical attention output.
+TEST(QsaGraphTest, Int8CachesNativeLayoutAndReadOnlyDrafter) {
+  {
+    ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT", "native");
+    BlockGraph block(/*tokens=*/1, /*int8=*/true);
+    Session session;
+    ASSERT_NO_FATAL_FAILURE(session.Build(&block, 1, /*in_place=*/true));
+    CheckLowered(session, /*int8_caches=*/true, /*int8_value_columns=*/true);
+    State state = RandomState(31);
+    ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 1, 101, 1, 501,
+                                 /*int8_value_columns=*/true));
+  }
+
+  Graph graph;
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto i8 = kLiteRtElementTypeInt8;
+  auto& q = graph.Input("q", f32, {1, kQueryHeads, 1, kDepth});
+  auto& k_cache = graph.Input("kv_cache_k_0", i8,
+                              {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+  auto& v_cache = graph.Input("kv_cache_v_0", i8,
+                              {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+  auto& topk = graph.Input("topk", i32, {1, 1, kTopk});
+  auto& mask =
+      graph.Input("mask", kLiteRtElementTypeBool, {1, 1, 1, kCacheLen});
+  auto& attention = graph.Tensor("attention", f32, {1, 1, kQueryHeads, kDepth});
+  graph.Composite("odml.sparse_sdpa_transposed",
+                  [](flexbuffers::Builder* attributes) {
+                    attributes->Int("block_topk", kTopk);
+                    attributes->Int("compress_ratio", 4);
+                    attributes->Int("k_ts_idx", 2);
+                    attributes->Float("scale", kAttentionScale);
+                    attributes->Int("v_ts_idx", 3);
+                  },
+                  {&q, &k_cache, &v_cache, &topk, &mask}, {&attention});
+  graph.Output(attention);
+
+  const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                            &graph.Get());
+  const std::vector<std::string> read_only_v = {"kv_cache_v_0"};
+  const std::vector<std::string> shared = {"kv_cache_k_0", "kv_cache_v_0"};
+  {
+    ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0");
+    auto rejected = litert::nvidia::BuildTensorRtEngine(
+        subgraph, read_only_v, /*weight_store=*/nullptr, shared);
+    EXPECT_FALSE(rejected.HasValue());
+  }
+
+  auto rows_built = litert::nvidia::BuildTensorRtEngine(
+      subgraph, read_only_v, /*weight_store=*/nullptr, shared);
+  ASSERT_TRUE(rows_built.HasValue()) << rows_built.Error().Message();
+  auto cols_built = litert::nvidia::BuildTensorRtEngine(
+      subgraph, /*read_only_value_cache_inputs=*/{}, /*weight_store=*/nullptr,
+      shared);
+  ASSERT_TRUE(cols_built.HasValue()) << cols_built.Error().Message();
+
+  EXPECT_TRUE(
+      litert::nvidia::IsTransposedValueCacheTensor(rows_built->input_names[2]));
+  EXPECT_FALSE(
+      litert::nvidia::IsTransposedValueCacheTensor(cols_built->input_names[2]));
+
+  Random random(33);
+  const auto q_host = random.Values(static_cast<size_t>(kQueryHeads) * kDepth);
+  const State state = RandomState(34);
+  const std::vector<int8_t> v_cols = RowsToColumns(state.v8);
+  std::vector<int32_t> topk_host(kTopk);
+  for (int i = 0; i < kTopk; ++i) topk_host[i] = i * 3;
+  std::vector<uint8_t> mask_host(kCacheLen, 0);
+  for (int c = 0; c < 120; ++c) mask_host[c] = 1;
+
+  auto run_read_only = [&](const litert::nvidia::TensorRtBuildResult& res,
+                           const std::vector<int8_t>& v_host,
+                           bool expect_rows) -> std::vector<uint8_t> {
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(res.engine.data(), res.engine.size()));
+    EXPECT_NE(engine, nullptr);
+    const nvinfer1::Dims vd =
+        engine->getTensorShape(res.input_names[2].c_str());
+    EXPECT_EQ(vd.nbDims, 4);
+    EXPECT_EQ(vd.d[2], expect_rows ? kCacheLen : kDepth);
+    EXPECT_EQ(vd.d[3], expect_rows ? kDepth : kCacheLen);
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    const std::array<size_t, 5> in_sizes = {
+        q_host.size() * sizeof(float), state.k8.size(), v_host.size(),
+        topk_host.size() * sizeof(int32_t), mask_host.size()};
+    const std::array<const void*, 5> in_data = {q_host.data(), state.k8.data(),
+                                                v_host.data(), topk_host.data(),
+                                                mask_host.data()};
+    std::array<void*, 5> d_in = {};
+    void* d_out = nullptr;
+    const size_t out_bytes = q_host.size() * sizeof(float);
+    for (size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(cudaMalloc(&d_in[i], in_sizes[i]), cudaSuccess);
+      EXPECT_EQ(
+          cudaMemcpy(d_in[i], in_data[i], in_sizes[i], cudaMemcpyHostToDevice),
+          cudaSuccess);
+      EXPECT_TRUE(ctx->setTensorAddress(res.input_names[i].c_str(), d_in[i]));
+    }
+    EXPECT_EQ(cudaMalloc(&d_out, out_bytes), cudaSuccess);
+    EXPECT_TRUE(ctx->setTensorAddress(res.output_names[0].c_str(), d_out));
+    cudaStream_t stream = nullptr;
+    EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    EXPECT_TRUE(ctx->enqueueV3(stream));
+    EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<uint8_t> out_host(out_bytes);
+    EXPECT_EQ(
+        cudaMemcpy(out_host.data(), d_out, out_bytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    cudaStreamDestroy(stream);
+    cudaFree(d_out);
+    for (void* p : d_in) cudaFree(p);
+    return out_host;
+  };
+
+  {
+    ScopedQsaInt8DecodeRow row_off(0);
+    const std::vector<uint8_t> rows_out =
+        run_read_only(*rows_built, state.v8, /*expect_rows=*/true);
+    const std::vector<uint8_t> cols_out =
+        run_read_only(*cols_built, v_cols, /*expect_rows=*/false);
+    EXPECT_EQ(rows_out, cols_out);
+  }
+}
+
+// LITERT_NVIDIA_QSA_INT8_TILED (unset / 2 = high-precision split-weight tiled,
+// 1 = single-pass FP16 tiled, 0 = CUDA-core FP32) routes multi-row INT8 sparse
+// attention over row-major caches through the selected path while leaving
+// caches/indexer outputs bit-identical across modes. With
+// LITERT_NVIDIA_QSA_INT8_DECODE_ROW=0, single-row decode outputs are also
+// bit-identical; with =1, tiled decode matches =0 within tight float
+// tolerance while state outputs stay bit-identical.
+TEST(QsaGraphTest, Int8TiledPrefillAndBitIdenticalDecode) {
+  {
+    BlockGraph block(/*tokens=*/1, /*int8=*/true);
+    Session high_session, fast_session, off_session;
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", nullptr);
+      ASSERT_NO_FATAL_FAILURE(high_session.Build(&block, 1, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "1");
+      ASSERT_NO_FATAL_FAILURE(fast_session.Build(&block, 1, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
+      ASSERT_NO_FATAL_FAILURE(off_session.Build(&block, 1, /*in_place=*/true));
+    }
+    CheckLowered(high_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(fast_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(off_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    // Single-row decode (LITERT_NVIDIA_QSA_INT8_DECODE_ROW=0): bit-for-bit
+    // identical across unset (=2), "1", and "0".
+    {
+      ScopedQsaInt8DecodeRow row_off(0);
+      State high_state = RandomState(41);
+      State fast_state = high_state;
+      State off_state = high_state;
+      for (int start = 101; start <= 110; ++start) {
+        ASSERT_NO_FATAL_FAILURE(
+            Step(high_session, block, high_state, 1, start, 1, 600 + start));
+        ASSERT_NO_FATAL_FAILURE(
+            Step(fast_session, block, fast_state, 1, start, 1, 600 + start));
+        ASSERT_NO_FATAL_FAILURE(
+            Step(off_session, block, off_state, 1, start, 1, 600 + start));
+        for (int out = 0; out < 6; ++out) {
+          EXPECT_EQ(high_session.Output(out), off_session.Output(out))
+              << "decode high output " << out << " start " << start;
+          EXPECT_EQ(fast_session.Output(out), off_session.Output(out))
+              << "decode fast output " << out << " start " << start;
+        }
+      }
+    }
+    // Single-row decode (LITERT_NVIDIA_QSA_INT8_DECODE_ROW=1): state outputs
+    // 1..5 stay bit-identical while quantized decode attention matches =0
+    // within tight float tolerance.
+    {
+      ScopedQsaInt8DecodeRow row_on(1);
+      State high_state = RandomState(43);
+      State fast_state = high_state;
+      State off_state = high_state;
+      for (int start = 101; start <= 110; ++start) {
+        ASSERT_NO_FATAL_FAILURE(
+            Step(high_session, block, high_state, 1, start, 1, 800 + start));
+        ASSERT_NO_FATAL_FAILURE(
+            Step(fast_session, block, fast_state, 1, start, 1, 800 + start));
+        ASSERT_NO_FATAL_FAILURE(
+            Step(off_session, block, off_state, 1, start, 1, 800 + start));
+        for (int out = 1; out < 6; ++out) {
+          EXPECT_EQ(high_session.Output(out), off_session.Output(out))
+              << "decode row-on high output " << out << " start " << start;
+          EXPECT_EQ(fast_session.Output(out), off_session.Output(out))
+              << "decode row-on fast output " << out << " start " << start;
+        }
+        const auto high_attn = FromBytes<float>(high_session.Output(0));
+        const auto fast_attn = FromBytes<float>(fast_session.Output(0));
+        const auto off_attn = FromBytes<float>(off_session.Output(0));
+        ASSERT_EQ(high_attn.size(), off_attn.size());
+        ASSERT_EQ(fast_attn.size(), off_attn.size());
+        double high_err_sq = 0.0;
+        double fast_err_sq = 0.0;
+        double ref_sq = 0.0;
+        for (size_t i = 0; i < off_attn.size(); ++i) {
+          const float tol = 1e-2f * (1.0f + std::fabs(off_attn[i]));
+          EXPECT_NEAR(high_attn[i], off_attn[i], tol)
+              << "decode row-on high attn " << i << " start " << start;
+          EXPECT_NEAR(fast_attn[i], off_attn[i], tol)
+              << "decode row-on fast attn " << i << " start " << start;
+          const double dh = static_cast<double>(high_attn[i]) -
+                            static_cast<double>(off_attn[i]);
+          const double df = static_cast<double>(fast_attn[i]) -
+                            static_cast<double>(off_attn[i]);
+          const double ov = static_cast<double>(off_attn[i]);
+          high_err_sq += dh * dh;
+          fast_err_sq += df * df;
+          ref_sq += ov * ov;
+        }
+        const double denom = std::sqrt(ref_sq);
+        const double high_rel_rms = ref_sq > 0.0
+                                        ? std::sqrt(high_err_sq) / denom
+                                        : std::sqrt(high_err_sq);
+        const double fast_rel_rms = ref_sq > 0.0
+                                        ? std::sqrt(fast_err_sq) / denom
+                                        : std::sqrt(fast_err_sq);
+        EXPECT_LT(high_rel_rms, 1e-3) << "start " << start;
+        EXPECT_LT(fast_rel_rms, 1e-3) << "start " << start;
+      }
+    }
+  }
+
+  // Prefill (tokens = 16, including a right-padded chunk): caches and indexer
+  // outputs stay bit-identical across unset (=2), "1", and "0"; default (=2)
+  // matches "0" much more tightly in relative RMS than "1" (with individual
+  // BF16-rounded elements within 1 BF16 ULP).
+  {
+    BlockGraph block(/*tokens=*/16, /*int8=*/true);
+    Session high_session, fast_session, off_session;
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", nullptr);
+      ASSERT_NO_FATAL_FAILURE(
+          high_session.Build(&block, 16, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "1");
+      ASSERT_NO_FATAL_FAILURE(
+          fast_session.Build(&block, 16, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
+      ASSERT_NO_FATAL_FAILURE(off_session.Build(&block, 16, /*in_place=*/true));
+    }
+    CheckLowered(high_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(fast_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(off_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    State high_state = RandomState(42);
+    std::fill(high_state.ring.begin(), high_state.ring.end(), 0.0f);
+    State fast_state = high_state;
+    State off_state = high_state;
+    const std::vector<std::pair<int, int>> chunks = {
+        {0, 16}, {16, 16}, {32, 13}};
+    uint32_t seed = 700;
+    for (const auto& [start, valid] : chunks) {
+      ++seed;
+      ASSERT_NO_FATAL_FAILURE(
+          Step(high_session, block, high_state, 16, start, valid, seed));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(fast_session, block, fast_state, 16, start, valid, seed));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(off_session, block, off_state, 16, start, valid, seed));
+      for (int out = 1; out < 6; ++out) {
+        EXPECT_EQ(high_session.Output(out), off_session.Output(out))
+            << "prefill high output " << out << " start " << start;
+        EXPECT_EQ(fast_session.Output(out), off_session.Output(out))
+            << "prefill fast output " << out << " start " << start;
+      }
+      const auto high_attn = FromBytes<float>(high_session.Output(0));
+      const auto fast_attn = FromBytes<float>(fast_session.Output(0));
+      const auto off_attn = FromBytes<float>(off_session.Output(0));
+      ASSERT_EQ(high_attn.size(), off_attn.size());
+      ASSERT_EQ(fast_attn.size(), off_attn.size());
+      double high_err_sq = 0.0;
+      double fast_err_sq = 0.0;
+      double ref_sq = 0.0;
+      for (size_t i = 0; i < off_attn.size(); ++i) {
+        EXPECT_NEAR(fast_attn[i], off_attn[i],
+                    1e-2f * (1.0f + std::fabs(off_attn[i])))
+            << "prefill fast attn " << i << " start " << start;
+        EXPECT_NEAR(high_attn[i], off_attn[i],
+                    1e-2f * (1.0f + std::fabs(off_attn[i])))
+            << "prefill high attn " << i << " start " << start;
+        const double dh = static_cast<double>(high_attn[i]) -
+                          static_cast<double>(off_attn[i]);
+        const double df = static_cast<double>(fast_attn[i]) -
+                          static_cast<double>(off_attn[i]);
+        high_err_sq += dh * dh;
+        fast_err_sq += df * df;
+        ref_sq +=
+            static_cast<double>(off_attn[i]) * static_cast<double>(off_attn[i]);
+      }
+      const double high_rel_rms = ref_sq > 0.0 ? std::sqrt(high_err_sq / ref_sq)
+                                               : std::sqrt(high_err_sq);
+      const double fast_rel_rms = ref_sq > 0.0 ? std::sqrt(fast_err_sq / ref_sq)
+                                               : std::sqrt(fast_err_sq);
+      EXPECT_LT(high_rel_rms, 5e-4) << "start " << start;
+      EXPECT_LE(high_rel_rms, fast_rel_rms) << "start " << start;
+    }
+  }
 }
 
 }  // namespace

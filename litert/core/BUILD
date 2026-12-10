@@ -43,6 +43,17 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "options_test",
+    srcs = ["options_test.cc"],
+    deps = [
+        ":options",
+        "//litert/c:litert_common",
+        "//litert/cc/internal:scoped_weight_source",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "build_stamp",
     srcs = ["build_stamp.cc"],
@@ -175,7 +186,10 @@ cc_test(
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/test:matchers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -186,8 +200,11 @@ cc_test(
     deps = [
         ":environment",
         "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
         "//litert/cc:litert_any",
-        "//litert/runtime:gpu_environment",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",
     ],

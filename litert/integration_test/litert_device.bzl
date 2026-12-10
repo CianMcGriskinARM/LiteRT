@@ -32,6 +32,7 @@ load("//litert/integration_test:litert_device_script.bzl", "litert_device_script
 
 # copybara:uncomment_begin(google-only)
 # load("//litert/integration_test/google:mobile_gtest.bzl", "android_device_gtest")
+# load("//litert/vendors/apple_coreai/build_defs:xcode27_platform_data.bzl", "xcode27_platform_data")
 # copybara:uncomment_end
 
 # MISCELLANEOUS ####################################################################################
@@ -56,6 +57,53 @@ def hidden_test_tags():
 
 # copybara:uncomment_begin(google-only)
 #
+# def _macos_dylib_collector_impl(ctx):
+#     dylibs = [f for f in ctx.files.libs if f.basename.endswith(".dylib")]
+#     out_files = []
+#     for lib in dylibs:
+#         out = ctx.actions.declare_file(ctx.attr.name + "/" + lib.basename)
+#         args = ctx.actions.args()
+#         args.add(lib)
+#         args.add(out)
+#         ctx.actions.run_shell(
+#             outputs = [out],
+#             inputs = [lib],
+#             command = 'cp -fL "$1" "$2"',
+#             arguments = [args],
+#             mnemonic = "CopyMacosDylib",
+#         )
+#         out_files.append(out)
+#
+#     # platform_data requires an executable target.
+#     executable = ctx.actions.declare_file(ctx.attr.name + ".sh")
+#     ctx.actions.write(
+#         output = executable,
+#         content = "#!/bin/sh\n",
+#         is_executable = True,
+#     )
+#     return [DefaultInfo(files = depset(out_files), executable = executable)]
+#
+# _macos_dylib_collector = rule(
+#     implementation = _macos_dylib_collector_impl,
+#     attrs = {
+#         "libs": attr.label_list(allow_files = True),
+#     },
+#     executable = True,
+# )
+#
+# def _macos_dylib_only_impl(ctx):
+#     dylibs = [f for f in ctx.attr.src[DefaultInfo].files.to_list() if f.basename.endswith(".dylib")]
+#     if not dylibs:
+#         fail("No .dylib files produced by {}".format(ctx.attr.src.label))
+#     return [DefaultInfo(files = depset(dylibs), runfiles = ctx.runfiles(files = dylibs))]
+#
+# _macos_dylib_only = rule(
+#     implementation = _macos_dylib_only_impl,
+#     attrs = {
+#         "src": attr.label(mandatory = True),
+#     },
+# )
+#
 # def _litert_mh_exec(
 #         name,
 #         target,
@@ -68,12 +116,29 @@ def hidden_test_tags():
 #         platform = "android",
 #         enable_ynnpack = False,
 #         extra_models = [],
-#         runtime_aot_models = False):
+#         runtime_aot_models = False,
+#         test_timeout_sec = None,
+#         aot_models = None,
+#         backend_id = "cpu"):
 #     """Wraps the mobile harness "mobile_test" macro"""
+#
+#     effective_test_timeout_sec = (
+#         test_timeout_sec if test_timeout_sec != None else (1800 if platform == "macos" else 3600)
+#     )
+#     if effective_test_timeout_sec <= 0:
+#         fail("test_timeout_sec must be positive, got {}".format(effective_test_timeout_sec))
+#
+#     # Preserve the legacy 3600s job timeout for existing targets whose Guitar
+#     # per_target_time_limit_secs defaults to 3600s; add the 1800s start timeout
+#     # headroom when callers explicitly raise test_timeout_sec above 3600s.
+#     effective_job_timeout_sec = (
+#         effective_test_timeout_sec + 1800 if effective_test_timeout_sec > 3600 else 3600
+#     )
 #
 #     if platform == "macos":
 #         mac_bin_name = name + "_mac_bin"
-#         platform_data(
+#         mac_platform_data_rule = xcode27_platform_data if backend_id == "apple_coreai" else platform_data
+#         mac_platform_data_rule(
 #             name = mac_bin_name,
 #             testonly = True,
 #             platform = "@bazel_tools//tools:host_platform",
@@ -81,9 +146,15 @@ def hidden_test_tags():
 #             target = target,
 #         )
 #         mac_files = {
+#             "client_plugin_jar": [
+#                 "//litert/integration_test/google:extra_options_client_plugin_host_deploy.jar",
+#             ],
 #             "mac_bin": [":" + mac_bin_name],
 #         }
 #         mac_exec_args = list(exec_args)
+#         if aot_models:
+#             mac_files["aot_models"] = [aot_models]
+#             mac_exec_args.append("--aot_models_dir=$$(aot_models)")
 #         mac_extra_model_tags = []
 #         for i, m in enumerate(data + extra_models):
 #             tag = "extra_model_{}".format(i)
@@ -95,20 +166,44 @@ def hidden_test_tags():
 #             "options": " ".join(mac_exec_args).replace("\\'", "'"),
 #         }
 #         if libs:
-#             mac_files["accelerator_dylib"] = [libs[0]]
+#             mac_dylib_target = libs[0]
+#             if backend_id == "apple_coreai":
+#                 mac_dylib_name = name + "_mac_dylib"
+#                 _macos_dylib_collector(
+#                     name = mac_dylib_name + "_collector",
+#                     testonly = True,
+#                     libs = libs,
+#                     tags = hidden_test_tags(),
+#                 )
+#                 xcode27_platform_data(
+#                     name = mac_dylib_name + "_mac",
+#                     testonly = True,
+#                     platform = "@bazel_tools//tools:host_platform",
+#                     tags = hidden_test_tags(),
+#                     target = ":" + mac_dylib_name + "_collector",
+#                 )
+#                 _macos_dylib_only(
+#                     name = mac_dylib_name,
+#                     testonly = True,
+#                     src = ":" + mac_dylib_name + "_mac",
+#                     tags = hidden_test_tags(),
+#                 )
+#                 mac_dylib_target = ":" + mac_dylib_name
+#             mac_files["accelerator_dylib"] = [mac_dylib_target]
 #             mac_params["dyld_library_path"] = "$$(accelerator_dylib)"
 #         mobile_test(
 #             tags = hidden_test_tags(),
 #             name = name,
 #             size = "enormous",
+#             dimensions = dimensions,
 #             files = mac_files,
 #             params = mac_params,
 #             args = [
 #                 "--run_as={}".format(run_as),
 #                 "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#                 "--test_timeout_sec=1800",
+#                 "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #                 "--start_timeout_sec=1800",
-#                 "--job_timeout_sec=3600",
+#                 "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #             ],
 #             device = "Mac",
 #             driver = "AiEdgeMacModelEval",
@@ -136,6 +231,9 @@ def hidden_test_tags():
 #             src = ":" + windows_bin_name + "_platform",
 #         )
 #         windows_files = {
+#             "client_plugin_jar": [
+#                 "//litert/integration_test/google:extra_options_client_plugin_host_deploy.jar",
+#             ],
 #             "windows_bin": [":" + windows_bin_name],
 #         }
 #         if libs:
@@ -166,7 +264,6 @@ def hidden_test_tags():
 #         windows_exec_args.append("2>&1")
 #         windows_params = {
 #             "options": " ".join(windows_exec_args),
-#             "timeout_sec": "3600",
 #         }
 #         mobile_test(
 #             tags = hidden_test_tags(),
@@ -178,9 +275,9 @@ def hidden_test_tags():
 #             args = [
 #                 "--run_as={}".format(run_as),
 #                 "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#                 "--test_timeout_sec=3600",
+#                 "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #                 "--start_timeout_sec=1800",
-#                 "--job_timeout_sec=3600",
+#                 "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #             ],
 #             device = "WindowsDevice",
 #             driver = "AiEdgeWindowsModelEval",
@@ -205,9 +302,9 @@ def hidden_test_tags():
 #         run_as = run_as,
 #         mh_args = [
 #             "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#             "--test_timeout_sec=3600",
+#             "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #             "--start_timeout_sec=1800",
-#             "--job_timeout_sec=3600",
+#             "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #         ],
 #         decorators = ["AndroidFilePusherDecorator"],
 #         default_shared_pool = False,
@@ -242,7 +339,9 @@ def litert_device_exec(
         model_providers = [],
         extra_models = [],
         runtime_aot_models = False,
+        aot_models = None,
         dimensions = None,
+        test_timeout_sec = None,
         testonly = True,
         tags = [],
         visibility = None):
@@ -266,8 +365,14 @@ def litert_device_exec(
         extra_models: A list of extra .tflite model paths or targets to push to the device.
         runtime_aot_models: If True, configures the Mobile Harness target to push runtime-supplied
             `aot_models` files (e.g., via `--file_aot_models=...`) to the device.
+        aot_models: Optional build-time compiled AOT model directory target passed via
+            `--aot_models_dir` on non-Android platforms (e.g. macOS).
         dimensions: Optional Mobile Harness device dimensions dict or device target label string
             overriding backend default.
+        test_timeout_sec: Optional per-test execution timeout in seconds for remote device runs
+            (defaults to 1800 on macOS, 3600 otherwise). Values > 3600 also require --test_timeout
+            for manual test runs (since size = "enormous" caps test execution at 3600s) or
+            per_target_time_limit_secs in Guitar.
         testonly: Whether the target is testonly.
         tags: List of tags to apply to the generated targets.
         visibility: Target visibility for generated local targets.
@@ -284,11 +389,16 @@ def litert_device_exec(
                     "DYLD_LIBRARY_PATH": lib_dir,
                     "LITERT_RUNTIME_LIB_DIR": lib_dir,
                 }
+            local_args = ["./" + host_rlocation(target)] + [a.replace("\\'", "").replace("\"", "") for a in exec_args]
+            local_data = [target] + backend.libs + data
+            if aot_models:
+                local_args.append("--aot_models_dir=./" + host_rlocation(aot_models))
+                local_data.append(aot_models)
             sh_test(
                 name = local_name,
                 srcs = ["//litert/integration_test:host_exec.sh"],
-                args = ["./" + host_rlocation(target)] + [a.replace("\\'", "").replace("\"", "") for a in exec_args],
-                data = [target] + backend.libs + data,
+                args = local_args,
+                data = local_data,
                 env = local_env,
                 tags = [
                     "local",
@@ -329,6 +439,9 @@ def litert_device_exec(
             enable_ynnpack = enable_ynnpack,
             extra_models = extra_models,
             runtime_aot_models = runtime_aot_models,
+            test_timeout_sec = test_timeout_sec,
+            aot_models = aot_models,
+            backend_id = backend_id,
         )
 
 def litert_device_test(

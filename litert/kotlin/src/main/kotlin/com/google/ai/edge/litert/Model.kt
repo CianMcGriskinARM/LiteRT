@@ -20,27 +20,32 @@ import android.content.res.AssetManager
 import androidx.annotation.VisibleForTesting
 
 /** The type of a tensor, including its element type and layout. */
+@UsedByNative("litert_compiled_model_jni.cc")
 data class TensorType
 @JvmOverloads
+@UsedByNative("litert_compiled_model_jni.cc")
 constructor(val elementType: ElementType, val layout: Layout? = null) {
 
   /** Data type of tensor elements. */
   // TODO(niuchl): Add support for more element types.
+  @UsedByNative("litert_compiled_model_jni.cc")
   enum class ElementType {
-    INT,
-    FLOAT,
-    INT8,
-    BOOLEAN,
-    INT64,
-    INT16,
+    @UsedByNative("litert_compiled_model_jni.cc") INT,
+    @UsedByNative("litert_compiled_model_jni.cc") FLOAT,
+    @UsedByNative("litert_compiled_model_jni.cc") INT8,
+    @UsedByNative("litert_compiled_model_jni.cc") BOOLEAN,
+    @UsedByNative("litert_compiled_model_jni.cc") INT64,
+    @UsedByNative("litert_compiled_model_jni.cc") INT16,
   }
 
   /** Layout of a tensor. */
+  @UsedByNative("litert_compiled_model_jni.cc")
   data class Layout
   @JvmOverloads
   constructor(val dimensions: List<Int>, val strides: List<Int> = listOf()) {
 
     @JvmOverloads
+    @UsedByNative("litert_compiled_model_jni.cc")
     constructor(
       dimensions: IntArray,
       strides: IntArray = intArrayOf(),
@@ -106,7 +111,8 @@ private constructor(
       numThreads?.let { builder.writeInt("num_threads", it.toLong()) }
       xnnPackFlags?.let { builder.writeInt("flags", it.toLong() and 0xFFFFFFFFL) }
       xnnPackWeightCachePath?.let { builder.writeString("weight_cache_file_path", it) }
-      builder.flush("cpu_options")
+      // Must match LrtGetCpuOptionsIdentifier(). Do not rename.
+      builder.flush("xnnpack")
     }
   }
 
@@ -509,6 +515,28 @@ private constructor(
       return nativeGetLastInferenceDurationNanoseconds(handle)
     }
 
+  /**
+   * Returns true if every op of the model runs on one of the accelerators the model was compiled
+   * for. The CPU counts when it is one of them, which is the case for `Options(Accelerator.NPU)`
+   * because it also allows the CPU. Use [isNonCpuFullyAccelerated] to find out whether the whole
+   * model runs on the NPU or the GPU.
+   */
+  @Throws(LiteRtException::class)
+  fun isFullyAccelerated(): Boolean {
+    assertNotDestroyed()
+    return nativeIsFullyAccelerated(handle)
+  }
+
+  /**
+   * Returns true if every op of the model runs on the NPU or the GPU. Returns false if any op runs
+   * on the CPU, for example when the NPU could not be used and the model fell back to the CPU.
+   */
+  @Throws(LiteRtException::class)
+  fun isNonCpuFullyAccelerated(): Boolean {
+    assertNotDestroyed()
+    return nativeIsNonCpuFullyAccelerated(handle)
+  }
+
   @Throws(LiteRtException::class)
   fun createInputBuffer(inputName: String, signature: String = ""): TensorBuffer {
     assertNotDestroyed()
@@ -901,6 +929,11 @@ private constructor(
 
     @JvmStatic
     private external fun nativeGetLastInferenceDurationNanoseconds(compiledModelHandle: Long): Long
+
+    @JvmStatic private external fun nativeIsFullyAccelerated(compiledModelHandle: Long): Boolean
+
+    @JvmStatic
+    private external fun nativeIsNonCpuFullyAccelerated(compiledModelHandle: Long): Boolean
 
     @JvmStatic private external fun nativeDestroy(handle: Long)
   }

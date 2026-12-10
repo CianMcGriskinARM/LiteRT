@@ -34,6 +34,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/detached_buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
@@ -79,11 +80,15 @@
 #include "tflite/interpreter.h"
 #include "tflite/schema/schema_generated.h"
 
+using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
 using ::testing::Pointwise;
 using ::testing::SizeIs;
+using ::testing::litert::IsError;
 using ::testing::litert::IsOkAndHolds;
 
 namespace litert {
@@ -201,7 +206,12 @@ TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
   EXPECT_FALSE(compiled->GetInputBufferRequirements("unused", 0));
   LITERT_ASSERT_OK_AND_ASSIGN(auto cache_files,
                               internal::RecursiveListDir(cache_dir));
-  EXPECT_FALSE(cache_files.empty());
+  // The seeded model was found, so nothing was compiled or cached again.
+  EXPECT_THAT(cache_files,
+              ElementsAre(internal::Join(
+                  {cache_dir, internal::Stem(kModelFileName),
+                   std::to_string(cache_key.content_hash),
+                   std::to_string(cache_key.config_hash) + ".tflite"})));
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
@@ -371,6 +381,34 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
   EXPECT_EQ(*duration_after_failed, -1);
 }
 
+// The reason for a compilation failure does not cross the C API, so the C API
+// must log it.
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CompilationFailureReasonIsLogged) {
+  LITERT_ASSERT_OK(LiteRtUseSinkLogger());
+  LITERT_ASSERT_OK(LiteRtClearSinkLogger(LiteRtGetDefaultLogger()));
+  // No accelerator can run the model on the GPU in this test, and the CPU is
+  // not requested.
+  auto compiled_model = CompiledModel::Create(
+      *env_, testing::GetTestFilePath(kModelFileName), HwAccelerators::kGpu);
+  std::vector<std::string> logs;
+  size_t num_logs = 0;
+  LITERT_EXPECT_OK(
+      LiteRtGetSinkLoggerSize(LiteRtGetDefaultLogger(), &num_logs));
+  for (size_t i = 0; i < num_logs; ++i) {
+    const char* message = nullptr;
+    LITERT_EXPECT_OK(
+        LiteRtGetSinkLoggerMessage(LiteRtGetDefaultLogger(), i, &message));
+    logs.push_back(message);
+  }
+  LITERT_ASSERT_OK(LiteRtUseStandardLogger());
+
+  EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
+  EXPECT_THAT(
+      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
+                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+}
+
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
        OwningCreateRejectsNonOwnedModel) {
   LITERT_ASSERT_OK_AND_ASSIGN(
@@ -491,7 +529,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
                                 input_buffer.TensorType());
     EXPECT_THAT(buffer_type.Layout().Dimensions(),
                 ElementsAre(resized_dims[0], resized_dims[1], resized_dims[2]));
-    input_map[input_name] = std::move(input_buffer);
+    input_map.emplace(input_name, std::move(input_buffer));
   }
 
   LITERT_ASSERT_OK_AND_ASSIGN(
@@ -502,7 +540,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   EXPECT_THAT(buffer_type.Layout().Dimensions(),
               ElementsAre(resized_dims[0], resized_dims[1], resized_dims[2]));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer);
+  output_map.emplace("tfl.add", std::move(output_buffer));
 
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
 }
@@ -649,11 +687,11 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, RunWithInputOutputMap) {
 
   // Create input and output map.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
-  input_map["arg0"] = std::move(input_buffer0);
-  input_map["arg1"] = std::move(input_buffer1);
+  input_map.emplace("arg0", std::move(input_buffer0));
+  input_map.emplace("arg1", std::move(input_buffer1));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer0);
+  output_map.emplace("tfl.add", std::move(output_buffer0));
 
   // Execute model with input and output maps instead of buffers.
   compiled_model.Run(input_map, output_map);
@@ -663,7 +701,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, RunWithInputOutputMap) {
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     for (auto i = 0; i < kTestOutputSize; ++i) {
       ABSL_LOG(INFO) << "Result: " << output[i] << "\t" << kTestOutputTensor[i];
@@ -733,17 +771,17 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 
   // Create input and output map for the first model.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input1_map;
-  input1_map["arg0"] = std::move(input1_buffer0);
-  input1_map["arg1"] = std::move(input1_buffer1);
+  input1_map.emplace("arg0", std::move(input1_buffer0));
+  input1_map.emplace("arg1", std::move(input1_buffer1));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output1_map;
-  output1_map["tfl.add"] = std::move(output1_buffer0);
+  output1_map.emplace("tfl.add", std::move(output1_buffer0));
 
   // Create input and output map for the second model.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input2_map;
-  input2_map["arg0"] = std::move(input2_buffer0);
-  input2_map["arg1"] = std::move(input2_buffer1);
+  input2_map.emplace("arg0", std::move(input2_buffer0));
+  input2_map.emplace("arg1", std::move(input2_buffer1));
   absl::flat_hash_map<absl::string_view, TensorBuffer> output2_map;
-  output2_map["tfl.add"] = std::move(output2_buffer0);
+  output2_map.emplace("tfl.add", std::move(output2_buffer0));
 
   // Execute models sequentially.
   LITERT_ASSERT_OK(model1.Run(input1_map, output1_map));
@@ -756,7 +794,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output1_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output1_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     for (auto i = 0; i < kTestOutputSize; ++i) {
       ABSL_LOG(INFO) << "Result: " << output[i] << "\t" << kTestOutputTensor[i];
@@ -769,7 +807,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
     LITERT_ASSERT_OK_AND_ASSIGN(
         auto lock_and_addr,
         litert::TensorBufferScopedLock::Create<const float>(
-            output2_map["tfl.add"], TensorBuffer::LockMode::kRead));
+            output2_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
     auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
     constexpr const float kTestOutputTensor2[] = {21, 42};  // 11 + 10, 22 + 20
     for (auto i = 0; i < kTestOutputSize; ++i) {
@@ -1013,11 +1051,11 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
       absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
-  input_map["arg0"] = std::move(input_buffer0);
-  input_map["arg1"] = std::move(input_buffer1);
+  input_map.emplace("arg0", std::move(input_buffer0));
+  input_map.emplace("arg1", std::move(input_buffer1));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["tfl.add"] = std::move(output_buffer);
+  output_map.emplace("tfl.add", std::move(output_buffer));
 
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map, &run_options));
   LITERT_ASSERT_OK(compiled_model.Run(compiled_model.DefaultSignatureKey(),
@@ -1032,7 +1070,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto lock_and_addr,
       litert::TensorBufferScopedLock::Create<const float>(
-          output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+          output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
   auto output = absl::MakeSpan(lock_and_addr.second, kTestOutputSize);
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
@@ -1566,7 +1604,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, ExternalTensorBinding) {
                               compiled_model.CreateOutputBuffers());
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
   ASSERT_THAT(output_buffers, SizeIs(1));
-  output_map["tfl.add"] = std::move(output_buffers[0]);
+  output_map.emplace("tfl.add", std::move(output_buffers[0]));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
   float kInputTensor[] = {1.0f, 1.0f};
@@ -1578,7 +1616,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, ExternalTensorBinding) {
           sizeof(kInputTensor)));
   LITERT_ASSERT_OK(
       arg0_buffer.Write<float>(absl::MakeConstSpan(kInputTensor, 2)));
-  input_map["arg0"] = std::move(arg0_buffer);
+  input_map.emplace("arg0", std::move(arg0_buffer));
 
   // Execute model with input and output buffers.
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
@@ -1587,7 +1625,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, ExternalTensorBinding) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto lock_and_addr,
       litert::TensorBufferScopedLock::Create<const float>(
-          output_map["tfl.add"], TensorBuffer::LockMode::kRead));
+          output_map.at("tfl.add"), TensorBuffer::LockMode::kRead));
   auto output = absl::MakeSpan(lock_and_addr.second, 2);
   constexpr float kExpectedOutput[] = {2.0f, 3.0f};
   EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kExpectedOutput));
@@ -1809,18 +1847,18 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, StringInput) {
 
   // Run the model.
   absl::flat_hash_map<absl::string_view, TensorBuffer> input_map;
-  input_map["indices"] = std::move(indices_buffer);
-  input_map["input"] = std::move(input_buffer);
+  input_map.emplace("indices", std::move(indices_buffer));
+  input_map.emplace("input", std::move(input_buffer));
 
   absl::flat_hash_map<absl::string_view, TensorBuffer> output_map;
-  output_map["output"] = std::move(output_buffer);
+  output_map.emplace("output", std::move(output_buffer));
 
   LITERT_ASSERT_OK(compiled_model.Run(input_map, output_map));
 
   // Verify output using the new utility
   LITERT_ASSERT_OK_AND_ASSIGN(
       std::vector<std::string> actual_outputs,
-      litert::util::GetStringsFromTensorBuffer(output_map["output"]));
+      litert::util::GetStringsFromTensorBuffer(output_map.at("output")));
 
   EXPECT_THAT(actual_outputs, ElementsAreArray(expected_outputs));
 }

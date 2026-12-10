@@ -43,6 +43,7 @@ set(LITERT_CC_PUBLIC_HEADERS
     litert_tensor_buffer_requirements.h
     litert_tensor_buffer_types.h
     litert_tensor_buffer.h
+    options/litert_apple_coreai_options.h
     options/litert_arm_vulkan_ml_options.h
     options/litert_compiler_options.h
     options/litert_concrete_options_base.h
@@ -116,7 +117,9 @@ set(LITERT_CC_HEADERS
 )
 
 # Core C++ API library
-# TODO (b/507233667): Convert this to an INTERFACE library.
+# Kept as a STATIC library over an empty source file: the LiteRT-LM CMake build
+# links cc/liblitert_cc_api.a by path. Header-only consumers can use
+# litert_cc_api_headers.
 add_library(litert_cc_api STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../c/empty.cc
 )

@@ -350,17 +350,22 @@ _PREBUILTS_HELPER_IMPORTS = (
     "import contextlib\n"
     "import hashlib\n"
     "import io\n"
+    "import os\n"
     "import re\n"
     "import shutil\n"
+    "import sys\n"
+    "import tempfile\n"
     "import urllib.error\n"
     "import urllib.parse\n"
+    "import urllib.request\n"
+    "import zipfile\n"
     "\n"
 )
 # Archive entries that are LiteRT vendor compiler plugins / dispatch libraries
 # for the host platforms the SDK sdists support.
 _PREBUILT_ENTRY_RE = re.compile(
-    r"^(linux_x86_64|linux_arm64|windows_x86_64|windows_arm64)/"
-    r"(lib)?LiteRt(CompilerPlugin|Dispatch)_\w+\.(so|dll)$"
+    r"^(linux_x86_64|linux_arm64|windows_x86_64|windows_arm64|macos_arm64)/"
+    r"(lib)?LiteRt(CompilerPlugin|Dispatch)_\w+\.(so|dll|dylib)$"
 )
 
 

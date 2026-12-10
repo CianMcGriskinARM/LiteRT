@@ -46,6 +46,9 @@ TEST(ApplyPluginFlagsTest, ParsePartitionStrategySuccess) {
   EXPECT_EQ(partition_strategy,
             kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected);
   EXPECT_EQ(AbslUnparseFlag(partition_strategy), "weakly_connected");
+  EXPECT_TRUE(AbslParseFlag("acyclic", &partition_strategy, &error));
+  EXPECT_EQ(partition_strategy, kLiteRtCompilerOptionsPartitionStrategyAcyclic);
+  EXPECT_EQ(AbslUnparseFlag(partition_strategy), "acyclic");
 }
 
 TEST(ApplyPluginFlagsTest, UnparsePartitionStrategySuccess) {
@@ -54,6 +57,11 @@ TEST(ApplyPluginFlagsTest, UnparsePartitionStrategySuccess) {
   EXPECT_EQ(
       AbslUnparseFlag(kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected),
       "weakly_connected");
+  EXPECT_EQ(AbslUnparseFlag(kLiteRtCompilerOptionsPartitionStrategyAcyclic),
+            "acyclic");
+  EXPECT_EQ(
+      AbslUnparseFlag(static_cast<LiteRtCompilerOptionsPartitionStrategy>(3)),
+      "unknown(3)");
 }
 
 TEST(ApplyPluginFlagsTest, ParseFlagsAndGetPartitionStrategySuccess) {
@@ -68,6 +76,16 @@ TEST(ApplyPluginFlagsTest, ParseFlagsAndGetPartitionStrategySuccess) {
                          options.Value().GetPartitionStrategy());
   EXPECT_EQ(partition_strategy,
             kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected);
+
+  absl::SetFlag(&FLAGS_partition_strategy,
+                kLiteRtCompilerOptionsPartitionStrategyAcyclic);
+  Expected<CompilerOptions> acyclic_options = CompilerOptions::Create();
+  ASSERT_TRUE(acyclic_options.HasValue());
+  ASSERT_TRUE(
+      UpdateCompilerOptionsFromFlags(acyclic_options.Value()).HasValue());
+  LITERT_ASSIGN_OR_ABORT(auto acyclic_strategy,
+                         acyclic_options.Value().GetPartitionStrategy());
+  EXPECT_EQ(acyclic_strategy, kLiteRtCompilerOptionsPartitionStrategyAcyclic);
 }
 
 // Serializes CompilerOptions to its TOML payload.
@@ -82,6 +100,26 @@ std::string ToToml(const CompilerOptions& options) {
   std::string toml_str(static_cast<const char*>(payload));
   if (payload_deleter) payload_deleter(payload);
   return toml_str;
+}
+
+TEST(ApplyPluginFlagsTest, RejectPartialCompilationFlagUpdatesCompilerOptions) {
+  absl::SetFlag(&FLAGS_compiler_options_reject_partial_compilation, false);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto default_options, CompilerOptions::Create());
+  LITERT_ASSERT_OK(UpdateCompilerOptionsFromFlags(default_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool default_value,
+                              default_options.GetRejectPartialCompilation());
+  EXPECT_FALSE(default_value);
+  EXPECT_THAT(ToToml(default_options),
+              ::testing::HasSubstr("reject_partial_compilation = false"));
+
+  absl::SetFlag(&FLAGS_compiler_options_reject_partial_compilation, true);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto enabled_options, CompilerOptions::Create());
+  LITERT_ASSERT_OK(UpdateCompilerOptionsFromFlags(enabled_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(bool enabled_value,
+                              enabled_options.GetRejectPartialCompilation());
+  EXPECT_TRUE(enabled_value);
+  EXPECT_THAT(ToToml(enabled_options),
+              ::testing::HasSubstr("reject_partial_compilation = true"));
 }
 
 class ApplyPluginInputShapeFlagsTest : public ::testing::Test {

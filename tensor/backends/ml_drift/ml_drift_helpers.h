@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -71,6 +72,16 @@ struct MlDriftBuildContext {
   absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>*
       shared_weight_descriptors = nullptr;
 
+  // Optional callback invoked by custom ops (such as `SparseMoeGatedMlp`) to
+  // register a new shared constant weight descriptor: streams it to an active
+  // persistent weight cache (`on_pack_move`) or uploads it immediately to GPU
+  // (`UploadAndCachePackedWeight`), dropping host bytes right away, inserting
+  // `{name, handle}` into `weight_name_to_handle` when `name` is non-empty,
+  // and returning a dataless `TensorHandle`.
+  absl::AnyInvocable<absl::StatusOr<ml_drift::GpuModelBuilder::TensorHandle>(
+      const std::string&, ml_drift::TensorDescriptor)>
+      upload_or_store_shared_weight;
+
   // True when the weights packed into `shared_weight_descriptors` by this
   // compilation are also persisted for later runs (a persistent weight cache
   // being built), so that packing costs are paid once.
@@ -117,12 +128,15 @@ struct MlDriftBuildContext {
                          size_t bytes, int count = 1);
 };
 
-// `LRT_ALLOW_8BIT_CONVS=1`: let ML Drift run large quantized FullyConnected /
-// convolutions with dynamically INT8-quantized activations and INT8 dot
-// products.
-inline bool Allow8BitConvsFromEnv() {
-  const char* env = std::getenv("LRT_ALLOW_8BIT_CONVS");
-  return env != nullptr && absl::string_view(env) == "1";
+// The boolean value (`1`/`0`/`true`/`false`/etc.) of the environment variable
+// `env_var_name`, or `std::nullopt` if it isn't set or isn't a boolean.
+std::optional<bool> BoolFromEnv(const char* env_var_name);
+
+// `LRT_ALLOW_8BIT_CONVS=1`/`0`: overrides whether ML Drift may run large
+// quantized FullyConnected / convolutions with dynamically INT8-quantized
+// activations and INT8 dot products.
+inline bool Allow8BitConvsFromEnv(bool default_value = false) {
+  return BoolFromEnv("LRT_ALLOW_8BIT_CONVS").value_or(default_value);
 }
 
 // The additive float zero points `-scale * zero_point` of the `num_channels`
@@ -133,6 +147,18 @@ inline bool Allow8BitConvsFromEnv() {
 // channel.
 absl::StatusOr<std::vector<float>> AdditiveZeroPoints(
     const graph::PerChannelAffineQuantization& pcq, int num_channels);
+
+// Computes per-output-channel sums (`sum_i`, length `shape.o`) of the signed
+// 2-bit quantized values (`[-2, 1]`, packed four per byte in `src`, low bits
+// first) across input channels for `FullyConnected` INT8-activation lowering.
+absl::StatusOr<std::vector<int32_t>> ComputePackedInt2WeightsSumI(
+    absl::Span<const uint8_t> src, const ml_drift::OHWI& shape);
+
+// Computes per-output-channel sums (`sum_i`, length `shape.o`) of the signed
+// 8-bit quantized values (`[-128, 127]`) across input channels for
+// `FullyConnected` INT8-activation lowering.
+absl::StatusOr<std::vector<int32_t>> ComputeInt8WeightsSumI(
+    absl::Span<const int8_t> src, const ml_drift::OHWI& shape);
 
 inline ml_drift::TensorDescriptor CopyDescriptorWithoutData(
     const ml_drift::TensorDescriptor& src) {

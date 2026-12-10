@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 import {CompiledModel} from './compiled_model';
 import {Environment} from './environment';
@@ -260,9 +260,9 @@ export class LiteRt {
    * Authors a tensor arithmetic function into an AuthoredModel.
    */
   author(fn: TensorFunction, compileOptions: CompileOptions = {}): AuthoredModel {
-    const environment =
-        compileOptions.environment ?? this.getDefaultEnvironment();
-    const model = new AuthoredModel(fn, {...compileOptions, environment});
+    // Leave `environment` unset when omitted so AuthoredModel can infer it
+    // from concrete Tensor inputs, falling back to the default environment.
+    const model = new AuthoredModel(fn, compileOptions);
     this.objectsToDelete.add(model);
     return model;
   }

@@ -90,7 +90,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
     ] + gles_deps() + select({
-        "//litert/build_common:android_gpu_enabled": [
+        "//litert/build_common:opengl_enabled": [
             "@ml_drift//ml_drift/gl:egl_environment",
             "@ml_drift//ml_drift/gl:gl_call",
             "@ml_drift//ml_drift/gl:gl_errors",
@@ -185,7 +185,7 @@ cc_library(
         "//litert/c/internal:litert_logging",
         "@com_google_absl//absl/synchronization",
     ] + select({
-        "//litert/build_common:android_gpu_enabled": [
+        "//litert/build_common:opengl_enabled": [
             "@ml_drift//ml_drift/gl:gl_call",
             "@ml_drift//ml_drift/gl:portable",
         ],
@@ -274,7 +274,7 @@ RUNTIME_TENSOR_BUFFER_HEADER_DEPS = [
     "//litert/cc:litert_macros",
     "@opencl_headers",
 ] + select({
-    "//litert/build_common:android_gpu_enabled": [
+    "//litert/build_common:opengl_enabled": [
         ":gl_buffer",
         ":gl_texture",
         "@ml_drift//ml_drift/gl:egl_environment",
@@ -473,6 +473,10 @@ GPU_ENVIRONMENT_DEPS = [
         "@ml_drift//ml_drift/cl:gl_interop",
         "@ml_drift//ml_drift/gl:egl_environment",
     ],
+    "//litert/build_common:linux_opengl_enabled": [
+        "@ml_drift//ml_drift/cl:gl_interop",
+        "@ml_drift//ml_drift/gl:egl_environment",
+    ],
     "//conditions:default": [],
 }) + gles_deps()
 
@@ -637,7 +641,9 @@ cc_library(
         "//litert/core/util:flatbuffer_tools",
         "//tflite:framework",
         "//tflite/converter/schema:schema_fbs",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@flatbuffers//:runtime_cc",
     ],
 )
@@ -662,21 +668,81 @@ cc_test(
     ],
 )
 
-cc_test(
-    name = "magic_number_utils_test",
-    srcs = ["magic_number_utils_test.cc"],
-    data = ["//litert/test:testdata/model_magic_test.tflite"],
+cc_library(
+    name = "shape_specialization_utils",
+    srcs = ["shape_specialization_utils.cc"],
+    hdrs = ["shape_specialization_utils.h"],
     deps = [
-        ":gpu_environment",
         ":magic_number_utils",
-        "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options",
-        "//litert/core:environment",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_consts",
+        "//litert/compiler/plugin:litert_compiler_options",
+        "//litert/core/model",
+        "//tflite/core:private_cc_api_stable",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "shape_specialization_utils_test",
+    srcs = ["shape_specialization_utils_test.cc"],
+    data = [
+        "//litert/test:testdata/magic_number_composite.tflite",
+        "//litert/test:testdata/model_magic_test.tflite",
+        "//litert/test:testdata/simple_add_dynamic_shape.tflite",
+        "//litert/test:testdata/simple_add_dynamic_shape_signature.tflite",
+    ],
+    deps = [
+        ":magic_number_utils",
+        ":shape_specialization_utils",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/plugin:litert_compiler_options",
         "//litert/core/model",
         "//litert/core/model:model_load",
         "//litert/test:common",
         "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "magic_number_utils_test",
+    srcs = ["magic_number_utils_test.cc"],
+    data = [
+        "//litert/test:testdata/magic_number_composite.tflite",
+        "//litert/test:testdata/model_magic_test.tflite",
+    ],
+    deps = [
+        ":magic_number_utils",
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/core:environment",
+        "//litert/core/model",
+        "//litert/core/model:buffer_manager",
+        "//litert/core/model:model_load",
+        "//litert/core/util:flatbuffer_tools",
+        "//litert/test:common",
+        "//litert/test:matchers",
+        "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -845,6 +911,7 @@ cc_library(
         "//litert/build_common:build_include_npu_enabled": [
             "//litert/compiler/plugin:compiler_plugin",
             "//litert/core/cache:compilation_cache",
+            "//litert/core/model:model_load",
             "//litert/core/model:model_serialize",
         ],
         "//conditions:default": [],
@@ -882,6 +949,7 @@ cc_test(
     name = "compiled_model_test",
     srcs = ["compiled_model_test.cc"],
     data = [
+        "//litert/test:testdata/cos_mul.tflite",
         "//litert/test:testdata/simple_add_dynamic_shape.tflite",
         "//litert/test:testdata/simple_model.tflite",
         "//litert/vendors/examples:example_dispatch_so",
@@ -992,6 +1060,10 @@ cc_test(
         "@com_google_absl//absl/types:span",
     ] + gtest_main_no_heapcheck_deps() + select({
         "//litert:android": [
+            "@ml_drift//ml_drift/gl:egl_environment",
+            "@ml_drift//ml_drift/gl:portable",
+        ],
+        "//litert/build_common:linux_opengl_enabled": [
             "@ml_drift//ml_drift/gl:egl_environment",
             "@ml_drift//ml_drift/gl:portable",
         ],

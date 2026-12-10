@@ -71,11 +71,13 @@ running in the Simulator requires an Apple silicon Mac.
 > [!NOTE]
 > Before LiteRT-Swift, the package was added from
 > `https://github.com/google-ai-edge/LiteRT` with a `release/<version>` branch.
-> Existing release branches keep working, but the `Package.swift` on `main` is
-> now development-only (see [Architecture](#architecture)), and the LiteRT
-> repository is large and uses Git LFS, which can make Xcode fail to check it
-> out with `git-lfs: command not found`. To switch, remove the `LiteRT`
-> package dependency from the project and add LiteRT-Swift as above.
+> The `release/2.3.0` branch still has that manifest, but the `Package.swift`
+> on `main` and on later release branches is development-only (see
+> [Architecture](#architecture)). The LiteRT repository is also large and uses
+> Git LFS, which can make Xcode or `swift package resolve` fail to check it
+> out with `git-lfs: command not found` or with `smudge filter lfs failed`
+> (`remote missing object`). To switch, remove the `LiteRT` package
+> dependency from the project and add LiteRT-Swift as above.
 
 ### Key Types
 
@@ -377,6 +379,10 @@ cp "${IOS_BAZEL_BIN}/litert/swift/CLiteRT.xcframework.zip" prebuilt/
 headers with their module map, and the accelerator dylibs it packages (such as
 `libLiteRtMetalAccelerator.dylib`). Convert it into
 `prebuilt/CLiteRT_mac.xcframework.zip` as follows:
+
+> **Note:** Build `:CLiteRT_mac` with Xcode 16.4 or later. The universal dylib
+> includes an x86_64 slice, and older Apple Clang versions reject
+> `__builtin_cpu_supports("f16c")`, which ML Drift uses on x86_64.
 
 ```shell
 bazel build -c opt --config=macos_arm64 \

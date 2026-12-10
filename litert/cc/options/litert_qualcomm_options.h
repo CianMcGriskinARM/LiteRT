@@ -483,6 +483,17 @@ class QualcommOptions : public ConcreteOptionsBase {
     return std::vector<std::int32_t>(ids, ids + number_of_ids);
   }
 
+  // Sets the initial output directory for tensor dumps.
+  // An empty string uses the default directory.
+  void SetTensorDumpDir(const std::string& tensor_dump_dir) {
+    LrtQualcommOptionsSetTensorDumpDir(options_, tensor_dump_dir.c_str());
+  }
+  StringView GetTensorDumpDir() const {
+    const char* val = "";
+    LrtQualcommOptionsGetTensorDumpDir(options_, &val);
+    return val;
+  }
+
   void SetIrJsonDir(const std::string& ir_json_dir) {
     LrtQualcommOptionsSetIrJsonDir(options_, ir_json_dir.c_str());
   }
@@ -816,6 +827,19 @@ class QualcommOptions : public ConcreteOptionsBase {
     auto status = LrtQualcommOptionsGetLpaiCoreSelection(options_, &val);
     if (status == kLiteRtStatusErrorNotFound) {
       return 0;
+    }
+    return val;
+  }
+
+  void SetLpaiPrepareConfig(const std::string& lpai_prepare_config) {
+    LrtQualcommOptionsSetLpaiPrepareConfig(options_,
+                                           lpai_prepare_config.c_str());
+  }
+  StringView GetLpaiPrepareConfig() const {
+    const char* val = "";
+    auto status = LrtQualcommOptionsGetLpaiPrepareConfig(options_, &val);
+    if (status != kLiteRtStatusOk) {
+      return "";
     }
     return val;
   }

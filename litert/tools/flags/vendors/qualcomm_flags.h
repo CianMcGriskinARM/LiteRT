@@ -156,6 +156,8 @@ ABSL_DECLARE_FLAG(int32_t, qualcomm_htp_weight_sharing_channel_tile_size);
 
 // DISPATCH OPTIONS ////////////////////////////////////////////////////////////
 
+ABSL_DECLARE_FLAG(std::string, qualcomm_tensor_dump_dir);
+
 ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::HtpPerformanceMode,
                   qualcomm_htp_performance_mode);
 
@@ -266,6 +268,7 @@ ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::LpaiClientPerfType,
 ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::LpaiCoreAffinityType,
                   qualcomm_lpai_core_affinity_type);
 ABSL_DECLARE_FLAG(uint32_t, qualcomm_lpai_core_selection);
+ABSL_DECLARE_FLAG(std::string, qualcomm_lpai_prepare_config);
 
 namespace litert::qualcomm {
 

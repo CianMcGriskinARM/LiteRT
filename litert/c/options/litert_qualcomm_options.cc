@@ -112,8 +112,10 @@ struct LrtQualcommOptionsT {
   std::optional<LrtQualcommOptionsDspPdSession> dsp_pd_session;
   std::optional<LrtQualcommOptionsDspEncoding> dsp_encoding;
   std::optional<std::vector<std::int32_t>> dump_tensor_ids;
+  std::optional<std::string> tensor_dump_dir;
   std::optional<std::string> ir_json_dir;
   std::optional<std::string> dlc_dir;
+  std::optional<std::string> lpai_prepare_config;
   std::optional<std::string> graph_transform;
   std::optional<std::uint32_t> vtcm_size;
   std::optional<std::uint32_t> htp_device_id;
@@ -272,12 +274,18 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
           }
           status = LrtQualcommOptionsSetDumpTensorIds(parsed_options,
                                                       ids.data(), ids.size());
+        } else if (key == "tensor_dump_dir") {
+          status = LrtQualcommOptionsSetTensorDumpDir(
+              parsed_options, std::string(value).c_str());
         } else if (key == "ir_json_dir") {
           status = LrtQualcommOptionsSetIrJsonDir(parsed_options,
                                                   std::string(value).c_str());
         } else if (key == "dlc_dir") {
           status = LrtQualcommOptionsSetDlcDir(parsed_options,
                                                std::string(value).c_str());
+        } else if (key == "lpai_prepare_config") {
+          status = LrtQualcommOptionsSetLpaiPrepareConfig(
+              parsed_options, std::string(value).c_str());
         } else if (key == "graph_transform") {
           status = LrtQualcommOptionsSetGraphTransform(
               parsed_options, std::string(value).c_str());
@@ -506,6 +514,10 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeStringArray("dump_tensor_ids", id_strings));
   }
+  if (options->tensor_dump_dir.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeString("tensor_dump_dir", *options->tensor_dump_dir));
+  }
   if (options->ir_json_dir.has_value()) {
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeString("ir_json_dir", *options->ir_json_dir));
@@ -593,6 +605,10 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
   if (options->lpai_core_selection.has_value()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeInt("lpai_core_selection",
                                              *options->lpai_core_selection));
+  }
+  if (options->lpai_prepare_config.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString("lpai_prepare_config",
+                                                *options->lpai_prepare_config));
   }
   if (options->qnn_lib_dir.has_value()) {
     LITERT_RETURN_IF_ERROR(
@@ -1084,6 +1100,26 @@ LiteRtStatus LrtQualcommOptionsGetHtpWeightSharingChannelTileSize(
 
 // DISPATCH OPTIONS ////////////////////////////////////////////////////////////
 
+LiteRtStatus LrtQualcommOptionsSetTensorDumpDir(LrtQualcommOptions options,
+                                             const char* tensor_dump_dir) {
+  if (options == nullptr || tensor_dump_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->tensor_dump_dir = tensor_dump_dir;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetTensorDumpDir(LrtQualcommOptions options,
+                                             const char** tensor_dump_dir) {
+  if (options == nullptr || tensor_dump_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *tensor_dump_dir = options->tensor_dump_dir.has_value()
+                         ? options->tensor_dump_dir->c_str()
+                         : "";
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus LrtQualcommOptionsSetHtpPerformanceMode(
     LrtQualcommOptions options,
     LrtQualcommOptionsHtpPerformanceMode htp_performance_mode) {
@@ -1297,6 +1333,28 @@ LiteRtStatus LrtQualcommOptionsGetDlcDir(LrtQualcommOptions options,
 
   *dlc_dir = options->dlc_dir.has_value() ? options->dlc_dir->c_str() : "";
 
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsSetLpaiPrepareConfig(
+    LrtQualcommOptions options, const char* lpai_prepare_config) {
+  if (options == nullptr || lpai_prepare_config == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  options->lpai_prepare_config = lpai_prepare_config;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetLpaiPrepareConfig(
+    LrtQualcommOptions options, const char** lpai_prepare_config) {
+  if (options == nullptr || lpai_prepare_config == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  *lpai_prepare_config = options->lpai_prepare_config.has_value()
+                             ? options->lpai_prepare_config->c_str()
+                             : "";
   return kLiteRtStatusOk;
 }
 

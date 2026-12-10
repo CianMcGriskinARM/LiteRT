@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_compiler_options.h"
 
@@ -31,6 +32,7 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptions) {
     partition_strategy = 1
     dummy_option = true
     max_partitions = 3
+    reject_partial_compilation = true
   )";
 
   LiteRtCompilerOptionsT options;
@@ -42,6 +44,34 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptions) {
             kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected);
   EXPECT_TRUE(options.dummy_option);
   EXPECT_EQ(options.max_partitions, 3);
+  EXPECT_TRUE(options.reject_partial_compilation);
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseAcyclicPartitionStrategy) {
+  constexpr absl::string_view kToml = R"(
+    partition_strategy = 2
+  )";
+
+  LiteRtCompilerOptionsT options;
+  ASSERT_EQ(ParseLiteRtCompilerOptions(kToml.data(), kToml.size(), &options),
+            kLiteRtStatusOk);
+
+  EXPECT_EQ(options.partition_strategy,
+            kLiteRtCompilerOptionsPartitionStrategyAcyclic);
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseRejectsUnknownPartitionStrategy) {
+  for (absl::string_view toml : {
+           absl::string_view(R"(partition_strategy = -1)"),
+           absl::string_view(R"(partition_strategy = 3)"),
+           absl::string_view(R"(partition_strategy = 99)"),
+           absl::string_view(R"(partition_strategy = "acyclic")"),
+       }) {
+    LiteRtCompilerOptionsT options;
+    EXPECT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
+              kLiteRtStatusErrorInvalidArgument)
+        << "toml: " << toml;
+  }
 }
 
 TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptionsDefaults) {
@@ -53,7 +83,28 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptionsDefaults) {
             kLiteRtCompilerOptionsPartitionStrategyDefault);
   EXPECT_FALSE(options.dummy_option);
   EXPECT_EQ(options.max_partitions, 0);
+  EXPECT_FALSE(options.reject_partial_compilation);
   EXPECT_FALSE(options.HasInputShapes());
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseRejectsInvalidRejectPartialCompilation) {
+  for (absl::string_view toml : {
+           absl::string_view(R"(reject_partial_compilation = 1)"),
+           absl::string_view(R"(reject_partial_compilation = "yes")"),
+       }) {
+    LiteRtCompilerOptionsT options;
+    EXPECT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
+              kLiteRtStatusErrorInvalidArgument)
+        << "toml: " << toml;
+  }
+
+  constexpr absl::string_view kFalseToml = "reject_partial_compilation = false";
+  LiteRtCompilerOptionsT options;
+  options.reject_partial_compilation = true;
+  ASSERT_EQ(ParseLiteRtCompilerOptions(kFalseToml.data(), kFalseToml.size(),
+                                       &options),
+            kLiteRtStatusOk);
+  EXPECT_FALSE(options.reject_partial_compilation);
 }
 
 TEST(LiteRtCompilerOptionsTest, ParseInputShapesFromToml) {
@@ -265,6 +316,8 @@ TEST(LiteRtCompilerOptionsTest, RoundTripsThroughCApi) {
   ASSERT_EQ(
       LrtAddCompilerOptionsPositionalInputShape(c_options, nullptr, dims, 3),
       kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetCompilerOptionsRejectPartialCompilation(c_options, true),
+            kLiteRtStatusOk);
 
   const char* identifier = nullptr;
   void* payload = nullptr;
@@ -279,6 +332,7 @@ TEST(LiteRtCompilerOptionsTest, RoundTripsThroughCApi) {
   LiteRtCompilerOptionsT options;
   ASSERT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
             kLiteRtStatusOk);
+  EXPECT_TRUE(options.reject_partial_compilation);
   ASSERT_EQ(options.positional_input_shapes.size(), 1);
   EXPECT_EQ(options.positional_input_shapes[0].signature_key, "");
   EXPECT_EQ(options.positional_input_shapes[0].dims,
@@ -319,6 +373,15 @@ TEST(LiteRtCompilerOptionsTest, PreservesAtSignInTensorName) {
   EXPECT_EQ(options.tensor_input_shapes[0].signature_key, "serving_default");
   EXPECT_EQ(options.tensor_input_shapes[0].name, "func@call/arg0:0");
   EXPECT_EQ(options.tensor_input_shapes[0].dims, (std::vector<int32_t>{1, 16}));
+}
+
+// Opaque option identifiers are a wire contract between the client-side API
+// and the LiteRT runtime, which can come from different LiteRT versions (e.g.
+// LiteRT in Google Play services, or a dynamically loaded libLiteRt.so).
+// Renaming one makes the options silently ignored on a version mismatch, so
+// this value must never change.
+TEST(LiteRtCompilerOptionsTest, IdentifierIsStable) {
+  EXPECT_STREQ(LiteRtCompilerOptionsT::Identifier(), "compiler_options_string");
 }
 
 }  // namespace

@@ -223,6 +223,22 @@ inline Quantization MakeBlockWiseQuantization(LiteRtTensor scales,
   return res;
 }
 
+// The `LiteRtQuantizationBlockWise::block_size` that the N-D `block_shape` of
+// block-wise quantization is equivalent to: B for [1, ..., 1, B], which blocks
+// only the last dimension. Returns 0 if `block_shape` is empty or blocks any
+// other dimension, which a block size cannot express.
+inline int32_t BlockSizeFromBlockShape(absl::Span<const int32_t> block_shape) {
+  if (block_shape.empty() || block_shape.back() <= 0) {
+    return 0;
+  }
+  for (size_t i = 0; i + 1 < block_shape.size(); ++i) {
+    if (block_shape[i] != 1) {
+      return 0;
+    }
+  }
+  return block_shape.back();
+}
+
 //
 // Tensor
 //
@@ -357,6 +373,13 @@ class LiteRtTensorT {
     defining_op_out_ind_ = 0;
   }
 
+  // Get the subgraph that owns this tensor, null if unattached or uncommitted
+  // inside LiteRtBuilderT.
+  LiteRtSubgraph Subgraph() const { return subgraph_; }
+
+  // Update the subgraph that owns this tensor.
+  void SetSubgraph(LiteRtSubgraph subgraph) { subgraph_ = subgraph; }
+
   // Any constant data associated with this tensor.
   const LiteRtWeightsT& Weights() const { return weights_; }
   LiteRtWeightsT& Weights() { return weights_; }
@@ -386,6 +409,18 @@ class LiteRtTensorT {
   // Helper to set quantization type id.
   void SetQTypeId(LiteRtQuantizationTypeId type_id) {
     quantization_.first = type_id;
+  }
+
+  // The N-D block shape of block-wise quantization, one entry per dimension of
+  // this tensor, or empty if the quantization has none. The ABI stable
+  // `LiteRtQuantizationBlockWise` only has a block size along the last
+  // dimension (see `BlockSizeFromBlockShape`), so the block shape a model was
+  // loaded with is kept here to serialize it back.
+  absl::Span<const int32_t> BlockShape() const { return block_shape_; }
+
+  // Update the N-D block shape of block-wise quantization.
+  void SetBlockShape(absl::Span<const int32_t> block_shape) {
+    block_shape_.assign(block_shape.begin(), block_shape.end());
   }
 
   // Get the tensor type of this tensor.
@@ -452,9 +487,11 @@ class LiteRtTensorT {
 
   LiteRtOp defining_op_ = nullptr;
   LiteRtParamIndex defining_op_out_ind_ = 0;
+  LiteRtSubgraph subgraph_ = nullptr;
 
   LiteRtWeightsT weights_;
   Quantization quantization_;
+  std::vector<int32_t> block_shape_;
   TensorType tensor_type_;
 
   std::string name_;
@@ -675,12 +712,13 @@ class LiteRtSubgraphT {
   // reference to it.
   template <class... Args>
   LiteRtTensorT& EmplaceTensor(Args&&... args) {
-    if (buffer_manager_ == nullptr) {
-      return tensors_.EmplaceBack(std::forward<Args>(args)...);
-    } else {
-      // std::cerr << "Emplacing tensor with buffer manager \n";
-      return tensors_.EmplaceBack(buffer_manager_, std::forward<Args>(args)...);
-    }
+    LiteRtTensorT& tensor =
+        (buffer_manager_ == nullptr)
+            ? tensors_.EmplaceBack(std::forward<Args>(args)...)
+            : tensors_.EmplaceBack(buffer_manager_,
+                                   std::forward<Args>(args)...);
+    tensor.SetSubgraph(this);
+    return tensor;
   }
 
   // Construct a new op which will be owned by this subgraph and get a
@@ -717,6 +755,9 @@ class LiteRtSubgraphT {
   // subgraph. Tensors are appended in order.
   void TransferTensorsFrom(LiteRtTensorT::Alloc& other) {
     tensors_.TransferFrom(other);
+    for (LiteRtTensor tensor : Tensors()) {
+      tensor->SetSubgraph(this);
+    }
   }
 
   // Reorders the ops in this subgraph to match the given order.
@@ -732,9 +773,40 @@ class LiteRtSubgraphT {
   explicit LiteRtSubgraphT(::litert::internal::BufferManager* buffer_manager)
       : buffer_manager_(buffer_manager) {};
   LiteRtSubgraphT(const LiteRtSubgraphT&) = delete;
-  LiteRtSubgraphT(LiteRtSubgraphT&&) = default;
+  LiteRtSubgraphT(LiteRtSubgraphT&& other) noexcept
+      : buffer_manager_(other.buffer_manager_),
+        tensors_(std::move(other.tensors_)),
+        ops_(std::move(other.ops_)),
+        inputs_(std::move(other.inputs_)),
+        outputs_(std::move(other.outputs_)),
+        name_(std::move(other.name_)) {
+    if (tensors_.Size() > 0) {
+      for (LiteRtTensor tensor : tensors_.Elements()) {
+        if (tensor->Subgraph() == &other) {
+          tensor->SetSubgraph(this);
+        }
+      }
+    }
+  }
   LiteRtSubgraphT& operator=(const LiteRtSubgraphT&) = delete;
-  LiteRtSubgraphT& operator=(LiteRtSubgraphT&&) = default;
+  LiteRtSubgraphT& operator=(LiteRtSubgraphT&& other) noexcept {
+    if (this != &other) {
+      buffer_manager_ = other.buffer_manager_;
+      tensors_ = std::move(other.tensors_);
+      ops_ = std::move(other.ops_);
+      inputs_ = std::move(other.inputs_);
+      outputs_ = std::move(other.outputs_);
+      name_ = std::move(other.name_);
+      if (tensors_.Size() > 0) {
+        for (LiteRtTensor tensor : tensors_.Elements()) {
+          if (tensor->Subgraph() == &other) {
+            tensor->SetSubgraph(this);
+          }
+        }
+      }
+    }
+    return *this;
+  }
 
   // Get the buffer manager for this subgraph.
   ::litert::internal::BufferManager* GetBufferManager() const {
@@ -1057,20 +1129,21 @@ class LiteRtModelT {
   // greater or equal to current.
   void ResizeSubgraphsDown(size_t size) { subgraphs_.ResizeDown(size); }
 
-  // Transfers the subgraph at the given index to the back of the given
-  // allocator. Also updates any IR owned by the model that refers to subgraphs
-  // by index (e.g. composites). Does not update any IR in the subgraphs being
-  // transferred.
-  void TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                          std::vector<size_t> indices);
+  // The mutations below move subgraphs and keep every subgraph index held by
+  // op options valid (see subgraph_refs.h). Each validates before mutating and
+  // leaves the model unchanged on failure.
 
   // Splits a model along the given subgraph indices. Returns a new model with
-  // the specified subgraphs that were moved from the model. Similar to
-  // TransferSubgraphTo but also handles op codes and buffer manager.
+  // the specified subgraphs, in the given order, that were moved from this
+  // model. Subgraph references inside the moved subgraphs are remapped to
+  // their positions in the new model, and references in the remaining
+  // subgraphs are remapped to their new positions here. Fails with
+  // kLiteRtStatusErrorInvalidGraphInvariant if any reference would cross
+  // between the two models.
   //
   // NOTE: This only copies enough IR to build a valid model. It does not handle
   // signatures, metadata etc.
-  LiteRtModelT Yank(std::vector<size_t> indices);
+  litert::Expected<LiteRtModelT> Yank(std::vector<size_t> ordered_indices);
 
   // Destroys the subgraphs at the given indices and remaps references in the
   // remaining subgraphs. References from destroyed subgraphs are ignored; a
@@ -1083,6 +1156,14 @@ class LiteRtModelT {
   // signature's subgraph, or must remove that signature itself.
   litert::Expected<std::vector<int32_t>> DiscardSubgraphs(
       std::vector<size_t> indices);
+
+  // Moves the subgraphs of `other` at the given indices to the end of this
+  // model, in the given order, offsetting references inside them by the
+  // current number of subgraphs here. `other` must have been produced by `Yank`
+  // on this model (same buffer manager, identical op code table); only the
+  // buffer manager is checked.
+  litert::Expected<void> AbsorbSubgraphsFrom(
+      LiteRtModelT& other, std::vector<size_t> ordered_indices);
 
   // SIGNATURES
 
@@ -1169,6 +1250,11 @@ class LiteRtModelT {
   void SetSourcePath(std::string path) { source_path_ = path; }
 
   const std::optional<std::string>& SourcePath() const { return source_path_; }
+
+  // Records that the FlatBuffer of the model may have been written to in
+  // memory, so that its bytes may no longer match its source file.
+  void MarkFlatbufferModified() { flatbuffer_modified_ = true; }
+  bool FlatbufferModified() const { return flatbuffer_modified_; }
 
   // EXTERNAL BUFFER GROUPS
 
@@ -1269,6 +1355,7 @@ class LiteRtModelT {
   TflOpCodes tfl_operator_codes_;
   TflFlatbuffer tfl_flatbuffer_;
   std::optional<std::string> source_path_;
+  bool flatbuffer_modified_ = false;
   std::vector<std::string> external_buffer_groups_;
 };
 
@@ -1394,6 +1481,9 @@ bool IsConstant(const LiteRtTensorT& tensor);
 
 // Is this tensor a subgraph input tensor?
 bool IsSubgraphInput(const LiteRtTensorT& tensor);
+
+// Is this tensor a subgraph output tensor?
+bool IsSubgraphOutput(const LiteRtTensorT& tensor);
 
 // MUTATORS
 
@@ -1549,11 +1639,12 @@ void AbslStringify(Sink& sink, const LiteRtTensorT& tensor) {
 template <class Sink>
 void AbslStringify(Sink& sink, const std::vector<LiteRtTensor>& tensors) {
   sink.Append("(");
-  for (auto it = tensors.begin(); it < tensors.end() - 1; ++it) {
-    sink.Append(absl::StrCat(**it));
-    sink.Append(",");
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    if (i > 0) {
+      sink.Append(",");
+    }
+    sink.Append(absl::StrCat(*tensors[i]));
   }
-  sink.Append(absl::StrCat(*tensors.back()));
   sink.Append(")");
 }
 

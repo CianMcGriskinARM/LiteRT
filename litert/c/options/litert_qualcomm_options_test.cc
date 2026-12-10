@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -349,6 +350,36 @@ TEST(LiteRtQualcommOptionsTest, DspEncoding) {
   LrtDestroyQualcommOptions(qualcomm_options);
 }
 
+TEST(LiteRtQualcommOptionsTest, TensorDumpDir) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, QualcommOptions::Create());
+  const char* dir = nullptr;
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetTensorDumpDir(options.Get(), &dir));
+  EXPECT_STREQ(dir, "");
+  EXPECT_EQ(SerializeAndParse(options.Get()).GetTensorDumpDir(), "");
+
+  std::string input_dir = "/tmp/dump";
+  LITERT_ASSERT_OK(
+      LrtQualcommOptionsSetTensorDumpDir(options.Get(), input_dir.c_str()));
+  input_dir.assign("changed");
+  LITERT_ASSERT_OK(LrtQualcommOptionsGetTensorDumpDir(options.Get(), &dir));
+  EXPECT_STREQ(dir, "/tmp/dump");
+  EXPECT_EQ(SerializeAndParse(options.Get()).GetTensorDumpDir(), "/tmp/dump");
+}
+
+TEST(LiteRtQualcommOptionsTest, TensorDumpDirInvalidArguments) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, QualcommOptions::Create());
+  const char* dir = nullptr;
+  EXPECT_EQ(LrtQualcommOptionsSetTensorDumpDir(nullptr, "/tmp/dump"),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsSetTensorDumpDir(options.Get(), nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetTensorDumpDir(nullptr, &dir),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetTensorDumpDir(options.Get(), nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(options.GetTensorDumpDir(), "");
+}
+
 TEST(LiteRtQualcommOptionsTest, IrJsonDir) {
   LrtQualcommOptions qualcomm_options;
   LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
@@ -370,6 +401,34 @@ TEST(LiteRtQualcommOptionsTest, DlcDir) {
 
   auto parsed = SerializeAndParse(qualcomm_options);
   EXPECT_EQ(parsed.GetDlcDir(), "test_dir");
+
+  LrtDestroyQualcommOptions(qualcomm_options);
+}
+
+TEST(LiteRtQualcommOptionsTest, LpaiPrepareConfig) {
+  LrtQualcommOptions qualcomm_options;
+  LITERT_ASSERT_OK(LrtCreateQualcommOptions(&qualcomm_options));
+
+  EXPECT_EQ(LrtQualcommOptionsSetLpaiPrepareConfig(nullptr, "config.json"),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsSetLpaiPrepareConfig(qualcomm_options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  const char* lpai_prepare_config = nullptr;
+  EXPECT_EQ(
+      LrtQualcommOptionsGetLpaiPrepareConfig(nullptr, &lpai_prepare_config),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtQualcommOptionsGetLpaiPrepareConfig(qualcomm_options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(LrtQualcommOptionsSetLpaiPrepareConfig(
+      qualcomm_options, "/tmp/lpai_prepare.json"));
+
+  const QualcommOptions default_options;
+  EXPECT_EQ(default_options.GetLpaiPrepareConfig(), "");
+
+  auto parsed = SerializeAndParse(qualcomm_options);
+  EXPECT_EQ(parsed.GetLpaiPrepareConfig(),
+            "/tmp/lpai_prepare.json");
 
   LrtDestroyQualcommOptions(qualcomm_options);
 }
@@ -650,6 +709,10 @@ TEST(QualcommOptionsTest, CppWrapper) {
   options->SetProfiling(QualcommOptions::Profiling::kDetailed);
   EXPECT_EQ(options->GetProfiling(), QualcommOptions::Profiling::kDetailed);
 
+  EXPECT_EQ(options->GetTensorDumpDir(), "");
+  options->SetTensorDumpDir("tmp");
+  EXPECT_EQ(options->GetTensorDumpDir(), "tmp");
+
   const std::vector<std::int32_t> kDumpTensorIds{1, 2, 3};
   EXPECT_TRUE(options->GetDumpTensorIds().empty());
   options->SetDumpTensorIds(kDumpTensorIds);
@@ -665,6 +728,10 @@ TEST(QualcommOptionsTest, CppWrapper) {
   EXPECT_EQ(options->GetDlcDir(), "");
   options->SetDlcDir("tmp");
   EXPECT_EQ(options->GetDlcDir(), "tmp");
+
+  EXPECT_EQ(options->GetLpaiPrepareConfig(), "");
+  options->SetLpaiPrepareConfig("tmp/lpai_prepare.json");
+  EXPECT_EQ(options->GetLpaiPrepareConfig(), "tmp/lpai_prepare.json");
 
   EXPECT_EQ(options->GetGraphTransform(), "");
   options->SetGraphTransform("option1,option2");

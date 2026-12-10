@@ -63,6 +63,15 @@ TEST(QnnOptionTest, BackendType) {
   EXPECT_EQ(options.GetBackendType(), kLpai);
 }
 
+TEST(BackendTypeToIrNameTest, MapsAllEnumerators) {
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kGpuBackend), "GPU");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kDspBackend), "DSP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kLpaiBackend), "LPAI");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kHtpBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kIrBackend), "HTP");
+  EXPECT_STREQ(BackendTypeToIrName(BackendType::kUndefinedBackend), "HTP");
+}
+
 TEST(QnnOptionTest, HtpPerformanceMode) {
   Options options;
 
@@ -429,6 +438,16 @@ TEST(QnnOptionTest, SetGraphIOTensorMemType) {
             GraphIOTensorMemType::kMemHandle);
 }
 
+TEST(QnnOptionTest, TensorDumpDir) {
+  Options options;
+  EXPECT_TRUE(options.GetTensorDumpDir().empty());
+  options.SetTensorDumpDir("/tmp/tensor_dumps");
+  EXPECT_EQ(options.GetTensorDumpDir(), "/tmp/tensor_dumps");
+  EXPECT_NE(options.Dump().find("/tmp/tensor_dumps"), std::string::npos);
+  options.SetTensorDumpDir("");
+  EXPECT_TRUE(options.GetTensorDumpDir().empty());
+}
+
 TEST(QnnOptionTest, Default) {
   Options options;
   EXPECT_EQ(options.GetLogLevel(), LogLevel::kInfo);
@@ -452,6 +471,7 @@ TEST(QnnOptionTest, Default) {
   EXPECT_EQ(options.GetDspEncoding(), DspEncoding::kStatic);
   EXPECT_TRUE(options.GetIrJsonDir().empty());
   EXPECT_TRUE(options.GetDlcDir().empty());
+  EXPECT_TRUE(options.GetLpaiPrepareConfig().empty());
   EXPECT_TRUE(options.GetGraphTransform().empty());
   EXPECT_EQ(options.GetVtcmSize(), 0);
   EXPECT_EQ(options.GetHtpDeviceId(), 0);
@@ -499,6 +519,9 @@ TEST(QnnOptionTest, LpaiOptions) {
 
   options.SetLpaiCoreSelection(0x01);
   EXPECT_EQ(options.GetLpaiCoreSelection(), 0x01u);
+
+  options.SetLpaiPrepareConfig("/tmp/lpai_prepare.json");
+  EXPECT_EQ(options.GetLpaiPrepareConfig(), "/tmp/lpai_prepare.json");
 }
 
 struct SdkVersionTest : public ::testing::Test {

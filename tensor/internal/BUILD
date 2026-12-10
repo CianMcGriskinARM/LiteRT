@@ -254,5 +254,20 @@ cc_library(
         ":graph",
         "//tensor:buffer",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "tensor_hash_test",
+    srcs = ["tensor_hash_test.cc"],
+    deps = [
+        ":graph",
+        ":tensor_hash",
+        ":type_id",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
     ],
 )

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,10 +53,17 @@ using TensorHandle = ::ml_drift::GpuModelBuilder::TensorHandle;
 //   4-token slices (`any_vis && !all_vis`) deduplicated against `topk`.
 // Running this once per `q_pos` removes `num_q_heads * splits` redundant mask
 // scans and deduplication loops from the attention kernels.
+//
+// Without `params` (`query_start_param_idx < 0`) every query row scans all
+// `cache_len / 4` mask slices. With `params`, whose element
+// `query_start_param_idx` is the cache position of query row 0, the mask rows
+// are prefix masks ending within `[query_start, query_start + seq_len]`, so
+// the only partially visible slices are the ones covering those tokens and the
+// scan covers just those `seq_len / 4 + 2` slices.
 class SparsePrepareBlocksOp : public ::ml_drift::GPUOperation {
  public:
   SparsePrepareBlocksOp(int seq_len, int cache_len, int block_topk,
-                        bool bool_mask)
+                        bool bool_mask, int query_start_param_idx)
       : seq_len_(seq_len) {
     work_group_size_ = ::ml_drift::int3(64, 1, 1);
     const int block_topk_slices = (block_topk + 3) / 4;
@@ -65,6 +73,21 @@ class SparsePrepareBlocksOp : public ::ml_drift::GPUOperation {
     args_.AddInt("cache_slices", cache_len / 4);
     args_.AddInt("block_topk", block_topk);
     args_.AddInt("block_topk_slices", block_topk_slices);
+
+    std::string scan_range_code = R"(
+  int scan_begin = 0;
+  int scan_end = args.cache_slices;
+)";
+    if (query_start_param_idx >= 0) {
+      const char* comps[4] = {"x", "y", "z", "w"};
+      scan_range_code = absl::StrCat(
+          "\n  int query_start = clamp(args.params.Read<int>(0, 0, ",
+          query_start_param_idx / 4, ", 0).", comps[query_start_param_idx % 4],
+          R"(, 0, args.cache_slices * 4);
+  int scan_begin = min(query_start / 4, args.cache_slices);
+  int scan_end = min((query_start + args.seq_len) / 4 + 1, args.cache_slices);
+)");
+    }
 
     const std::string mask_s_code = bool_mask ? R"(
       bool4 m4 = args.mask.Read<bool>(q_pos, 0, s, 0);
@@ -129,10 +152,11 @@ MAIN_FUNCTION($0) {
     args.prep_blocks.Write(blk4, q_pos, 0, bs, 0);
 )",
                          smem_topk_store, R"(  }
-
+)",
+                         scan_range_code, R"(
   int tail0 = -1;
   int tail1 = -1;
-  for (int s = tid; s < args.cache_slices; s += 64) {
+  for (int s = scan_begin + tid; s < scan_end; s += 64) {
 )",
                          mask_s_code, R"(
     bool any_vis = v0 || v1 || v2 || v3;
@@ -230,7 +254,8 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
   SparseSdpaOp(const ::ml_drift::GpuInfo& gpu_info, int num_q_heads,
                int num_kv_heads, int heads_per_wg, int splits, int seq_len,
                int head_dim, int cache_len, int prep_slices, float scale,
-               bool bool_mask, bool from_cache_update)
+               bool bool_mask, bool from_cache_update, bool quant_kv,
+               float scale_k, float scale_v)
       : num_head_groups_(num_q_heads / heads_per_wg),
         seq_len_(seq_len),
         splits_(splits) {
@@ -245,7 +270,12 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
     args_.AddInt("head_slices", head_slices);
     args_.AddInt("cache_slices", cache_slices);
     args_.AddInt("prep_slices", prep_slices);
-    args_.AddFloat("scale", scale);
+    // Fold `scale_k` into `args.scale` so K dequantization costs zero extra
+    // multiplies inside the inner block loop.
+    args_.AddFloat("scale", quant_kv ? (scale * scale_k) : scale);
+    if (quant_kv && splits == 1) {
+      args_.AddFloat("scale_v", scale_v);
+    }
     if (from_cache_update) {
       const int k_stride_slice = cache_slices * 4;
       const int k_stride_head = head_slices * k_stride_slice;
@@ -287,8 +317,12 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
                 ? absl::StrCat("args.key_cache.Read<float>(k_base + ", r, ")")
                 : absl::StrCat("args.key_cache.Read<float>(base_tok + ", r,
                                ", kv_head, ", ds_expr, ", 0)");
+        const std::string k_expr =
+            quant_kv
+                ? absl::StrCat("(", k_read, " - ucl::Init<float4>(128.0f))")
+                : k_read;
         absl::StrAppend(&out, "        if (v", r, ") {\n",
-                        "          float4 kv = ", k_read, ";\n");
+                        "          float4 kv = ", k_expr, ";\n");
         for (int h = 0; h < heads_per_wg; ++h) {
           absl::StrAppend(&out, "          partial_qk_", h, ".", comps[r],
                           " += dot(", q_prefix, "_", h, ", kv);\n");
@@ -310,10 +344,14 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
                         ds_expr, " * 4;\n");
         const char* comps[4] = {"x", "y", "z", "w"};
         for (int r = 0; r < 4; ++r) {
-          absl::StrAppend(
-              &out, "        if (v", r, ") {\n",
-              "          float4 vv = args.value_cache.Read<float>(v_base + ", r,
-              ");\n");
+          const std::string v_read =
+              absl::StrCat("args.value_cache.Read<float>(v_base + ", r, ")");
+          const std::string v_expr =
+              quant_kv
+                  ? absl::StrCat("(", v_read, " - ucl::Init<float4>(128.0f))")
+                  : v_read;
+          absl::StrAppend(&out, "        if (v", r, ") {\n",
+                          "          float4 vv = ", v_expr, ";\n");
           for (int h = 0; h < heads_per_wg; ++h) {
             absl::StrAppend(&out, "          ", acc_prefix, "_", h,
                             " += probs_", h, ".", comps[r], " * vv;\n");
@@ -321,16 +359,22 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
           absl::StrAppend(&out, "        }\n");
         }
       } else {
+        const std::string v_sub =
+            quant_kv ? " - ucl::Init<float4>(128.0f)" : "";
         absl::StrAppend(
             &out, "        int d0 = ", ds_expr, " * 4;\n",
             "        float4 u0 = args.value_cache.Read<float>(d0 + 0, kv_head, "
-            "b_id, 0);\n",
+            "b_id, 0)",
+            v_sub, ";\n",
             "        float4 u1 = args.value_cache.Read<float>(d0 + 1, kv_head, "
-            "b_id, 0);\n",
+            "b_id, 0)",
+            v_sub, ";\n",
             "        float4 u2 = args.value_cache.Read<float>(d0 + 2, kv_head, "
-            "b_id, 0);\n",
+            "b_id, 0)",
+            v_sub, ";\n",
             "        float4 u3 = args.value_cache.Read<float>(d0 + 3, kv_head, "
-            "b_id, 0);\n",
+            "b_id, 0)",
+            v_sub, ";\n",
             "        if (!v0) { u0.x = 0.0f; u1.x = 0.0f; u2.x = 0.0f; u3.x = "
             "0.0f; }\n",
             "        if (!v1) { u0.y = 0.0f; u1.y = 0.0f; u2.y = 0.0f; u3.y = "
@@ -570,6 +614,7 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
                         "    }\n  }\n");
       }
     } else {
+      const std::string inv_num = quant_kv ? "args.scale_v" : "1.0f";
       for (int h = 0; h < heads_per_wg; ++h) {
         absl::StrAppend(
             &code, "  {\n    int q_head = q_head0 + ", h,
@@ -578,8 +623,8 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
             "    if (sum_",
             h,
             " > 0.0f) {\n"
-            "      inv_sum = 1.0f / sum_",
-            h,
+            "      inv_sum = ",
+            inv_num, " / sum_", h,
             ";\n"
             "    }\n"
             "    if (tid < args.head_slices) {\n"
@@ -640,12 +685,15 @@ class SparseSdpaOp : public ::ml_drift::GPUOperation {
 class SparseFlashDecodeCombineOp : public ::ml_drift::GPUOperation {
  public:
   SparseFlashDecodeCombineOp(int num_q_heads, int seq_len, int head_slices,
-                             int splits)
+                             int splits, bool quant_kv, float scale_v)
       : num_q_heads_(num_q_heads),
         seq_len_(seq_len),
         wg_size_((head_slices <= 32) ? 32 : 64) {
     work_group_size_ = ::ml_drift::int3(wg_size_, 1, 1);
     args_.AddInt("head_slices", head_slices);
+    if (quant_kv) {
+      args_.AddFloat("scale_v", scale_v);
+    }
 
     std::string code = R"(
 MAIN_FUNCTION($0) {
@@ -686,7 +734,7 @@ MAIN_FUNCTION($0) {
 
   float inv_l = 0.0f;
   if (l_sum > 0.0f) {
-    inv_l = 1.0f / l_sum;
+    inv_l = INV_L_NUM / l_sum;
   }
   float4 out_val = acc * ucl::Init<float4>(inv_l);
   args.dst_tensor::type dst_val = ucl::Convert<args.dst_tensor::type>(out_val);
@@ -694,7 +742,9 @@ MAIN_FUNCTION($0) {
 }
 )";
     absl::StrReplaceAll(
-        {{"SPLITS", absl::StrCat(splits)}, {"WG_SIZE", absl::StrCat(wg_size_)}},
+        {{"SPLITS", absl::StrCat(splits)},
+         {"WG_SIZE", absl::StrCat(wg_size_)},
+         {"INV_L_NUM", quant_kv ? "args.scale_v" : "1.0f"}},
         &code);
     code_ = std::move(code);
   }
@@ -722,9 +772,11 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
     const std::vector<uint32_t>& output_ids,
     const SparseSdpaTransposedAttributes& attr,
     ::ml_drift::GpuModelBuilder* model_builder) {
-  if (input_ids.size() != 5 || output_ids.size() != 1) {
+  const bool has_params = input_ids.size() == kSparseSdpaParamsGpuInput + 1;
+  if ((input_ids.size() != kSparseSdpaParamsGpuInput && !has_params) ||
+      output_ids.size() != 1) {
     return absl::InvalidArgumentError(
-        "odml.sparse_sdpa_transposed expects 5 inputs and 1 output.");
+        "odml.sparse_sdpa_transposed expects 5 or 6 inputs and 1 output.");
   }
   if (attr.compress_ratio != 4 || attr.block_topk <= 0 || attr.k_ts_idx != 2 ||
       attr.v_ts_idx != 3) {
@@ -744,6 +796,58 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
                         model_builder->GetTensor(input_ids[4]));
   ABSL_ASSIGN_OR_RETURN(TensorHandle dst,
                         model_builder->GetTensor(output_ids[0]));
+
+  const bool quant_k =
+      key_cache.tensor_desc.GetDataType() == ::ml_drift::DataType::kUint8;
+  const bool quant_v =
+      value_cache.tensor_desc.GetDataType() == ::ml_drift::DataType::kUint8;
+  if (quant_k != quant_v) {
+    return absl::InvalidArgumentError(
+        "odml.sparse_sdpa_transposed expects both or none of the KV caches "
+        "to be quantized.");
+  }
+  const bool quant_kv = quant_k && quant_v;
+  if (!quant_kv &&
+      (!::ml_drift::IsFloatType(key_cache.tensor_desc.GetDataType()) ||
+       !::ml_drift::IsFloatType(value_cache.tensor_desc.GetDataType()))) {
+    return absl::InvalidArgumentError(
+        "odml.sparse_sdpa_transposed expects float KV caches when not "
+        "quantized.");
+  }
+  if (quant_kv) {
+    if (attr.kv_cache_dtype != ::ml_drift::DataType::kInt8) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed expects kv_cache_dtype == kInt8 for "
+          "kUint8 KV cache descriptors.");
+    }
+    if (!attr.from_cache_update) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed expects quantized KV caches in the "
+          "odml.cache_update layout.");
+    }
+    if (key_cache.tensor_desc.GetStorageType() !=
+            ::ml_drift::TensorStorageType::kBuffer ||
+        value_cache.tensor_desc.GetStorageType() !=
+            ::ml_drift::TensorStorageType::kBuffer) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed with quantized KV cache requires "
+          "kBuffer storage.");
+    }
+    if (!attr.scale_k.has_value() || !std::isfinite(*attr.scale_k) ||
+        *attr.scale_k <= 0.0f || !attr.scale_v.has_value() ||
+        !std::isfinite(*attr.scale_v) || *attr.scale_v <= 0.0f) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed expects finite positive scale_k and "
+          "scale_v for quantized KV caches.");
+    }
+  } else if (attr.kv_cache_dtype != ::ml_drift::DataType::kUnknown ||
+             attr.scale_k.has_value() || attr.scale_v.has_value()) {
+    return absl::InvalidArgumentError(
+        "odml.sparse_sdpa_transposed received quantized KV cache attributes "
+        "for float KV caches.");
+  }
+  const float scale_k = quant_kv ? *attr.scale_k : 1.0f;
+  const float scale_v = quant_kv ? *attr.scale_v : 1.0f;
 
   const ::ml_drift::BHWC q_shape = query.tensor_desc.GetBHWCShape();
   const ::ml_drift::BHWC kc_shape = key_cache.tensor_desc.GetBHWCShape();
@@ -771,13 +875,37 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
           ::ml_drift::DataType::kInt32, ::ml_drift::TensorStorageType::kBuffer,
           ::ml_drift::BHWC(1, 1, seq_len, prep_slices * 4));
   TensorHandle prep_blocks = model_builder->AddTensor(prep_desc);
-  auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
-      seq_len, cache_len, attr.block_topk, bool_mask);
-  prep_op->AddSrcTensor("topk", topk.tensor_desc);
-  prep_op->AddSrcTensor("mask", mask.tensor_desc);
-  prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
-  model_builder->AddGpuOperation({topk, mask}, {prep_blocks},
-                                 std::move(prep_op), "sparse_prepare_blocks");
+  if (has_params) {
+    ABSL_ASSIGN_OR_RETURN(
+        TensorHandle params,
+        model_builder->GetTensor(input_ids[kSparseSdpaParamsGpuInput]));
+    const int num_params = params.tensor_desc.GetBHWCShape().c;
+    if (params.tensor_desc.GetDataType() != ::ml_drift::DataType::kInt32 ||
+        attr.query_start_param_idx < 0 ||
+        attr.query_start_param_idx >= num_params) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed expects int32 params that hold "
+          "query_start_param_idx.");
+    }
+    auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
+        seq_len, cache_len, attr.block_topk, bool_mask,
+        attr.query_start_param_idx);
+    prep_op->AddSrcTensor("topk", topk.tensor_desc);
+    prep_op->AddSrcTensor("mask", mask.tensor_desc);
+    prep_op->AddSrcTensor("params", params.tensor_desc);
+    prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
+    model_builder->AddGpuOperation({topk, mask, params}, {prep_blocks},
+                                   std::move(prep_op), "sparse_prepare_blocks");
+  } else {
+    auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
+        seq_len, cache_len, attr.block_topk, bool_mask,
+        /*query_start_param_idx=*/-1);
+    prep_op->AddSrcTensor("topk", topk.tensor_desc);
+    prep_op->AddSrcTensor("mask", mask.tensor_desc);
+    prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
+    model_builder->AddGpuOperation({topk, mask}, {prep_blocks},
+                                   std::move(prep_op), "sparse_prepare_blocks");
+  }
 
   // When `from_cache_update` is true, `odml.cache_update` wrote K and V via
   // `WriteLinear(..., idx)`, addressing `(idx)` on BUFFER / IMAGE_BUFFER and
@@ -812,7 +940,7 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
   auto sdpa_op = std::make_unique<SparseSdpaOp>(
       gpu_info, num_q_heads, num_kv_heads, heads_per_wg, splits, seq_len,
       head_dim, cache_len, prep_slices, attr.scale, bool_mask,
-      attr.from_cache_update);
+      attr.from_cache_update, quant_kv, scale_k, scale_v);
   sdpa_op->AddSrcTensor("query", query.tensor_desc);
   sdpa_op->AddSrcTensor("key_cache", kc_src_desc);
   sdpa_op->AddSrcTensor("value_cache", vc_src_desc);
@@ -833,7 +961,7 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
         std::move(sdpa_op), "sparse_sdpa_split");
 
     auto combine_op = std::make_unique<SparseFlashDecodeCombineOp>(
-        num_q_heads, seq_len, head_slices, splits);
+        num_q_heads, seq_len, head_slices, splits, quant_kv, scale_v);
     combine_op->AddSrcTensor("part", part.tensor_desc);
     combine_op->AddDstTensor("dst_tensor", dst.tensor_desc);
     model_builder->AddGpuOperation({part}, {dst}, std::move(combine_op),

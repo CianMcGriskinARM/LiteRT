@@ -15,15 +15,43 @@
 # Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//litert/build_common:litert_build_defs.bzl", "litert_bin", "litert_dispatch_api")
 load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
 load("//litert/integration_test:litert_device.bzl", "litert_device_test")
+load("//litert/integration_test:litert_device_common.bzl", "device_rlocation")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:private"],
     features = ["-layering_check"],  # buildifier: disable=no-layering-check
+)
+
+cc_library(
+    name = "context_graph_registry",
+    hdrs = ["context_graph_registry.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "context_graph_registry_test",
+    srcs = ["context_graph_registry_test.cc"],
+    deps = [
+        ":context_graph_registry",
+        "//litert/c:litert_common",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 litert_dispatch_api(
@@ -56,6 +84,7 @@ litert_dispatch_api(
     so_name = "libLiteRtDispatch_Qualcomm.so",
     visibility = ["//litert:litert_public"],
     deps = [
+        ":context_graph_registry",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options_header",
@@ -88,6 +117,8 @@ litert_dispatch_api(
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -129,6 +160,7 @@ litert_bin(
     }),
     visibility = ["//visibility:public"],
     deps = [
+        ":context_graph_registry",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options_header",
@@ -161,6 +193,8 @@ litert_bin(
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -189,17 +223,25 @@ litert_device_test(
     backend_id = "qualcomm",
     data = [
         "//litert/test:testdata/simple_add_uint16_qualcomm.bin",
+        "//litert/test:testdata/simple_model.tflite",
         "//litert/test:testdata/simple_model_npu.tflite",
         "//litert/test:testdata/simple_model_qualcomm.bin",
+    ],
+    exec_args = [
+        "--dispatch_library_dir={}".format(device_rlocation("//litert/vendors/qualcomm/dispatch:libLiteRtDispatch_Qualcomm.so", True)),
     ],
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_runtime_c_api_shared_lib",
         "//litert/c/internal:litert_runtime_context_testonly",
         "//litert/cc:litert_any",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_environment",
         "//litert/cc:litert_environment_options",
         "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc/options:litert_qualcomm_options",
         "//litert/core:filesystem_testonly",
         "//litert/test:common",
         "//litert/test:matchers_oss",

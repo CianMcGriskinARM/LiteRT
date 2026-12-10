@@ -188,6 +188,34 @@ cc_library(
     ],
     tags = ["manual"],
     deps = [
+        ":concat_last_axis_plugin",
+        ":rotated_linear_prologue_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "rotated_linear_prologue_plugin",
+    srcs = ["rotated_linear_prologue_plugin.cc"],
+    hdrs = ["rotated_linear_prologue_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "concat_last_axis_plugin",
+    srcs = ["concat_last_axis_plugin.cc"],
+    hdrs = ["concat_last_axis_plugin.h"],
+    tags = ["manual"],
+    deps = [
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -261,11 +289,462 @@ cc_library(
 )
 
 cc_library(
+    name = "lut_linear_plugin",
+    srcs = ["lut_linear_plugin.cc"],
+    hdrs = ["lut_linear_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "lut_moe_plugin",
+    srcs = ["lut_moe_plugin.cc"],
+    hdrs = ["lut_moe_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "moe_scale_blocks",
+    hdrs = ["moe_scale_blocks.h"],
+)
+
+cc_test(
+    name = "moe_scale_blocks_test",
+    srcs = ["moe_scale_blocks_test.cc"],
+    deps = [
+        ":moe_scale_blocks",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Pure C++ MoE weight encoding IDs and INT2->INT4 re-encoding tables (shared by
+# moe_ext_op and moe_plugin without pulling FlatBuffers into dispatch_api_so).
+cc_library(
+    name = "moe_ext_encoding",
+    hdrs = ["moe_ext_encoding.h"],
+)
+
+# The forms of the "moe" custom op beyond blockwise INT4 experts: what the
+# plugin decides about them without TensorRT.
+cc_library(
+    name = "moe_ext_op",
+    hdrs = ["moe_ext_op.h"],
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_scale_blocks",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_op_test",
+    srcs = ["moe_ext_op_test.cc"],
+    deps = [
+        ":moe_ext_op",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_plugin_test",
+    srcs = ["moe_ext_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_plugin",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_plugin_gathered_prefill_test",
+    srcs = ["moe_ext_plugin_test.cc"],
+    env = {
+        "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_plugin",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_graph_test",
+    srcs = ["moe_ext_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_plugin",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_graph_switches_off_test",
+    srcs = ["moe_ext_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_MOE_CINT2": "0",
+        "LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION": "0",
+        "LITERT_NVIDIA_TENSORRT_MOE_INT8": "0",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    local_defines = ["MOE_EXT_SWITCHES_OFF=1"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_ext_encoding",
+        ":moe_plugin",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Pure host matcher and factor dequantizer for top-level Kronecker rotation
+# chains (RESHAPE -> FC [-> TRANSPOSE -> FC -> TRANSPOSE] -> RESHAPE), without
+# TensorRT or CUDA dependencies so its tests run on CPU.
+cc_library(
+    name = "moe_input_rotation",
+    hdrs = ["moe_input_rotation.h"],
+    deps = [
+        ":moe_ext_encoding",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "moe_input_rotation_test",
+    srcs = ["moe_input_rotation_test.cc"],
+    deps = [
+        ":moe_input_rotation",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "kronecker_rotation_plugin",
+    srcs = ["kronecker_rotation_plugin.cc"],
+    hdrs = ["kronecker_rotation_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "kronecker_rotation_plugin_test",
+    srcs = ["kronecker_rotation_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":kronecker_rotation_plugin",
+        ":moe_plugin",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "moe_ext_graph_capture_test",
+    srcs = ["moe_ext_graph_capture_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_plugin",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Pure host predicates recognizing odml.rotated_linear projections (single or
+# last-axis CONCATENATION) feeding fused gated-delta blocks, without TensorRT.
+cc_library(
+    name = "gated_delta_rotated_join",
+    hdrs = ["gated_delta_rotated_join.h"],
+    deps = [
+        ":rotated_linear_op",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_rotated_join_test",
+    srcs = ["gated_delta_rotated_join_test.cc"],
+    deps = [
+        ":gated_delta_rotated_join",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_rotated_fusion_test",
+    srcs = ["gated_delta_rotated_fusion_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decomposition_source",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/tools:tflite_builder",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The ops of the position preamble of a graph with QSA composites that the
+# default partition policy takes into the engine: predicates over the graph,
+# without TensorRT.
+cc_library(
+    name = "qsa_position_preamble",
+    hdrs = ["qsa_position_preamble.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "qsa_position_preamble_test",
+    srcs = ["qsa_position_preamble_test.cc"],
+    deps = [
+        ":qsa_position_preamble",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
     hdrs = ["moe_plugin.h"],
     tags = ["manual"],
     deps = [
+        ":kronecker_rotation_plugin",
+        ":moe_ext_encoding",
+        ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -422,6 +901,61 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "rotated_linear_prologue_plugin_test",
+    srcs = ["rotated_linear_prologue_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":rotated_linear_prologue_plugin",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_reference",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "concat_last_axis_plugin_test",
+    srcs = ["concat_last_axis_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":concat_last_axis_plugin",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 cc_library(
     name = "weight_store_builder",
     srcs = ["weight_store_builder.cc"],
@@ -465,6 +999,310 @@ cc_test(
     ],
 )
 
+# The lines of the compile log that count, per signature, the ops of the kinds
+# that share an op code with others (a composite name, a custom code).
+cc_library(
+    name = "tracked_ops_log",
+    hdrs = ["tracked_ops_log.h"],
+)
+
+cc_test(
+    name = "tracked_ops_log_test",
+    srcs = ["tracked_ops_log_test.cc"],
+    deps = [
+        ":tracked_ops_log",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The model of the partition call in progress, through which a predicate over
+# a composite reads its decomposition.
+cc_library(
+    name = "decomposition_source",
+    hdrs = ["decomposition_source.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+# The odml.rotated_linear composite: what the plugin decides about it without
+# TensorRT.
+cc_library(
+    name = "rotated_linear_op",
+    hdrs = ["rotated_linear_op.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+# The decompositions of that composite that the plugin lowers.
+cc_library(
+    name = "rotated_linear_decomposition",
+    hdrs = ["rotated_linear_decomposition.h"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_op",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+# Small models with one such composite and its decomposition, loaded as LiteRT
+# loads a model file.
+cc_library(
+    name = "rotated_linear_test_model",
+    testonly = True,
+    hdrs = ["rotated_linear_test_model.h"],
+    deps = [
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia/tools:tflite_builder",
+        "//tflite/schema:schema_fbs",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_op_test",
+    srcs = ["rotated_linear_op_test.cc"],
+    deps = [
+        ":rotated_linear_op",
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_decomposition_test",
+    srcs = ["rotated_linear_decomposition_test.cc"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_decomposition",
+        ":rotated_linear_op",
+        ":rotated_linear_test_model",
+        "//litert/c:litert_op_code",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The composite computed on the host as its definition gives it: what the
+# tests hold the engine's results to.
+cc_library(
+    name = "rotated_linear_reference",
+    hdrs = ["rotated_linear_reference.h"],
+)
+
+cc_test(
+    name = "rotated_linear_reference_test",
+    srcs = ["rotated_linear_reference_test.cc"],
+    deps = [
+        ":rotated_linear_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The models and inputs of rotated_linear_graph_test and what the reference
+# expects of them, without TensorRT.
+cc_library(
+    name = "rotated_linear_graph_cases",
+    testonly = True,
+    hdrs = ["rotated_linear_graph_cases.h"],
+    deps = [
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_graph_cases_test",
+    srcs = ["rotated_linear_graph_cases_test.cc"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_decomposition",
+        ":rotated_linear_graph_cases",
+        ":rotated_linear_op",
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The lowering of the odml.rotated_linear composite, run on a GPU. Its
+# switches are read once per process, hence a target for each setting: the
+# three forms of dynamic_int8, the product in TensorRT's layers in place of
+# the CUDA kernels, and the composite declined.
+[
+    cc_test(
+        name = "rotated_linear_graph" + suffix + "_test",
+        srcs = ["rotated_linear_graph_test.cc"],
+        env = env,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":decomposition_source",
+            ":rotated_linear_graph_cases",
+            ":rotated_linear_op",
+            ":rotated_linear_prologue_plugin",
+            ":rotated_linear_reference",
+            ":rotated_linear_test_model",
+            ":tensorrt_graph_builder",
+            ":weight_store_builder",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "//litert/vendors/nvidia:windows_compat",
+            "//tflite/schema:schema_fbs",
+            "@com_google_absl//absl/debugging:leak_check",
+            "@com_google_googletest//:gtest_main",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_reference_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "reference",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_float_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "float",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_tensorrt_product",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_prologue_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+    ]
+]
+
+# Whole-graph CUDA graph capture tests for odml.rotated_linear, isolating each
+# lowered construct under TensorRT-RTX's kWHOLE_GRAPH_CAPTURE strategy.
+[
+    cc_test(
+        name = "rotated_linear_graph_capture" + suffix + "_test",
+        srcs = ["rotated_linear_graph_capture_test.cc"],
+        env = env,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":decomposition_source",
+            ":rotated_linear_graph_cases",
+            ":rotated_linear_op",
+            ":rotated_linear_prologue_plugin",
+            ":rotated_linear_reference",
+            ":rotated_linear_test_model",
+            ":tensorrt_graph_builder",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "//tflite/schema:schema_fbs",
+            "@com_google_absl//absl/debugging:leak_check",
+            "@com_google_googletest//:gtest_main",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_float_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "float",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+    ]
+]
+
 cc_library(
     name = "tensorrt_graph_builder",
     srcs = [
@@ -476,32 +1314,48 @@ cc_library(
         "tensorrt_graph_builder.h",
     ],
     tags = ["manual"],
+    textual_hdrs = [
+        "moe_ext_lowering.inc",
+        "rotated_linear_lowering.inc",
+    ],
     deps = [
         ":cache_update_plugin",
+        ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":gated_delta_plugin",
+        ":gated_delta_rotated_join",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
+        ":kronecker_rotation_plugin",
+        ":lut_linear_plugin",
+        ":moe_ext_op",
+        ":moe_input_rotation",
         ":moe_plugin",
+        ":moe_scale_blocks",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
         ":qsa_attention_plugin",
+        ":qsa_position_preamble",
         ":quant_attention_plugin",
         ":quant_linear_plugin",
+        ":rotated_linear_decomposition",
+        ":rotated_linear_op",
+        ":rotated_linear_prologue_plugin",
         ":slot_plugins",
         ":subbyte_gemv_plugin",
         ":weight_store_builder",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
-        "//litert/c:litert_op_options",
+        "//litert/c/internal:litert_compiler_context_header",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_ranked_tensor_type",
-        "//litert/cc/internal:litert_op_options",
+        "//litert/cc/internal:litert_tfl_types",
         "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:memory_profile",
@@ -608,6 +1462,7 @@ cc_test(
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
         "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:quant_linear_reference",
         "//tflite/schema:schema_fbs",
@@ -679,6 +1534,14 @@ cc_test(
     env = {
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "1",
     },
+    # The test declares the plugin's entry point as an import on Windows
+    # (LITERT_CAPI_EXPORT outside the library), and an import alone does not
+    # make the linker load the plugin's object from its static library:
+    # naming the symbol does, and the import then resolves to it.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
     tags = [
         "exclusive",
         "manual",
@@ -692,6 +1555,7 @@ cc_test(
     }),
     deps = [
         ":compiler_plugin",
+        ":quant_attention_test_graph",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
@@ -707,6 +1571,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
     ],
 )
 
@@ -740,13 +1605,23 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":decomposition_source",
+        ":qsa_position_preamble",
         ":tensorrt_graph_builder",
+        ":tracked_ops_log",
         ":weight_holder_calibration",
         ":weight_store_builder",
-        "//litert/c:litert_builder",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        # Needed at dlopen time (flatbuffers::ClassicLocale).
+        "@flatbuffers",  # keep
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "//litert/c:litert_builder_header",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
-        "//litert/c:litert_op_options",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/cc:litert_element_type",
@@ -754,9 +1629,7 @@ litert_dynamic_lib(
         "//litert/cc:litert_macros",
         "//litert/cc/internal:litert_c_types_printing",
         "//litert/compiler/cc:litert_model",
-        "//litert/compiler/plugin:algo",
         "//litert/core:filesystem",
-        "//litert/core/model",
         "//litert/vendors/c:litert_compiler_plugin",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "//litert/vendors/nvidia:bytecode",
@@ -765,11 +1638,6 @@ litert_dynamic_lib(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/strings:string_view",
-        "@local_cuda//:cuda_headers",
-        "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
@@ -792,6 +1660,29 @@ cc_library(
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
+    name = "qsa_attention_plugin_test",
+    srcs = ["qsa_attention_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:qsa_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
 )
 
@@ -822,8 +1713,119 @@ cc_test(
         "//litert/cc:litert_buffer_ref",
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:qsa_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The ops of a position preamble through the graph builder: the INT32 SIGN's
+# lowering, and SELECT and table lookups by it.
+cc_test(
+    name = "qsa_position_preamble_graph_test",
+    srcs = ["qsa_position_preamble_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_position_preamble",
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_plugin_test",
+    srcs = ["gated_delta_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gated_delta_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The Gated DeltaNet composites of an exported graph through the graph
+# builder and their plugins.
+cc_test(
+    name = "gated_delta_block_graph_test",
+    srcs = ["gated_delta_block_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:gated_delta_reference",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",

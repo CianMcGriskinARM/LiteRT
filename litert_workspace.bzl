@@ -84,9 +84,9 @@ def litert_workspace():
     # XNNPACK
     tf_http_archive(
         name = "XNNPACK",
-        sha256 = "3dd175888ce02e283673d483e7458790ca258148f0c2558b1a7f1fc6cb8da83c",
-        strip_prefix = "XNNPACK-edecd8af5e45bde84a36fa8220c80d6878824de2",
-        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip"),
+        sha256 = "ff6846e02e5074bd777f08ab8423e75d0e0377ced1f7bf676cb3747d666188b2",
+        strip_prefix = "XNNPACK-01764f044c3926d58dd61b51cbb6597539b689e6",
+        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/01764f044c3926d58dd61b51cbb6597539b689e6.zip"),
     )
 
     # KleidiAI (XNNPACK dependency)
@@ -108,9 +108,9 @@ def litert_workspace():
     # pthreadpool
     tf_http_archive(
         name = "pthreadpool",
-        sha256 = "9b9fb1179b71021c0c048504eab636424c58e9c8374404754ece6d7cd90f26d4",
-        strip_prefix = "pthreadpool-15a6644ba1c45f1acc16ac1e883efc3e56c6bed2",
-        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/15a6644ba1c45f1acc16ac1e883efc3e56c6bed2.zip"),
+        sha256 = "6b6b7b72541624fc11b063dd549ed4cd55af63ca0af4945315a9097891280172",
+        strip_prefix = "pthreadpool-29d52fac2d329118e0223a9348c5ca761bceda5e",
+        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/29d52fac2d329118e0223a9348c5ca761bceda5e.zip"),
     )
 
     # Slinky (XNNPACK dependency)
@@ -126,9 +126,9 @@ def litert_workspace():
         name = "cpuinfo",
         # Needed to build cpuinfo with MSVC for Windows ARM64.
         patch_file = ["//third_party/cpuinfo:cpuinfo_windows_arm64_msvc.patch"],
-        sha256 = "1cffb88e4b6cbb59eb67253cc0b1365e8d907afabd90b012299df780961d3b11",
-        strip_prefix = "cpuinfo-731932997e55e84900e6f95aefb6edd167b0edcc",
-        urls = tf_mirror_urls("https://github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.zip"),
+        sha256 = "60f758240032413a31d288e7c76e8a3a81e869c8d6ce05869ad799b33e7b0a63",
+        strip_prefix = "cpuinfo-783a616b2197d7e48d6507210d1d0009fbf1f590",
+        urls = tf_mirror_urls("https://github.com/pytorch/cpuinfo/archive/783a616b2197d7e48d6507210d1d0009fbf1f590.zip"),
     )
 
     # Eigen

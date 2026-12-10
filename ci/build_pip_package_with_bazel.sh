@@ -137,6 +137,70 @@ if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
   # <site-packages>/ai_edge_litert_sdk_intel/vendors/intel_openvino/{compiler,dispatch}/.
   patchelf --set-rpath '$ORIGIN:$ORIGIN/../../../../openvino/libs' "${PREBUILTS_X86_DIR}"/*IntelOpenvino.so
 
+  # The NVIDIA TensorRT-RTX libraries. Bazel downloads the CUDA toolkit and the
+  # TensorRT-RTX SDK that they build against (see third_party/nvidia_sdk).
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} \
+    //litert/vendors/nvidia/compiler:compiler_plugin_so \
+    //litert/vendors/nvidia/dispatch:dispatch_api_so
+  install -m 0755 \
+    bazel-bin/litert/vendors/nvidia/compiler/libLiteRtCompilerPlugin_Nvidia.so \
+    bazel-bin/litert/vendors/nvidia/dispatch/libLiteRtDispatch_Nvidia.so \
+    "${PREBUILTS_X86_DIR}/"
+  "${CI_BUILD_PYTHON:-python3}" - "${PREBUILTS_X86_DIR}" <<'EOF'
+import pathlib
+import re
+import subprocess
+import sys
+
+lib_dir = pathlib.Path(sys.argv[1])
+max_glibc = (2, 31)
+expected = {
+    "libLiteRtCompilerPlugin_Nvidia.so": "LiteRtCompilerPluginQueryInterface",
+    "libLiteRtDispatch_Nvidia.so": "LiteRtDispatchQueryInterface",
+}
+required_needed = ("libtensorrt_rtx.so.1", "libcudart.so.12")
+
+for filename, entrypoint in expected.items():
+  path = lib_dir / filename
+  assert path.is_file() and path.stat().st_size > 0, f"Missing or empty {path}"
+
+  hdr = subprocess.check_output(["readelf", "-h", str(path)], text=True)
+  assert "X86-64" in hdr, f"{filename} is not an x86-64 ELF binary"
+
+  dyn = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+  needed = set(re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn))
+  for dep in required_needed:
+    assert dep in needed, f"{filename} missing DT_NEEDED {dep}; got {sorted(needed)}"
+
+  vers = subprocess.check_output(["readelf", "-V", str(path)], text=True)
+  glibc_vers = [
+      tuple(int(x) for x in m.split("."))
+      for m in set(re.findall(r"GLIBC_(\d+(?:\.\d+)*)", vers))
+  ]
+  assert glibc_vers, f"{filename} has no GLIBC version entries"
+  highest = max(glibc_vers)
+  assert highest <= max_glibc, (
+      f"{filename} requires GLIBC_{'.'.join(map(str, highest))} > "
+      f"GLIBC_{'.'.join(map(str, max_glibc))}"
+  )
+
+  syms = subprocess.check_output(
+      ["nm", "-D", "--defined-only", str(path)], text=True
+  )
+  exported = {
+      line.split()[-1].split("@")[0]
+      for line in syms.splitlines()
+      if len(line.split()) >= 3
+  }
+  assert entrypoint in exported, f"{filename} does not export {entrypoint}"
+  print(
+      f"Verified {filename}: x86-64 ELF, max GLIBC_"
+      f"{'.'.join(map(str, highest))}, exports {entrypoint}, "
+      f"DT_NEEDED includes {', '.join(required_needed)}"
+  )
+EOF
+
   bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
     ${BAZEL_FLAGS} --config=cross_compile_linux_arm64 \
     ${CUSTOM_BAZEL_FLAGS} \
@@ -260,6 +324,41 @@ bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     //ci/tools/python/vendor_sdk/intel:ai_edge_litert_sdk_intel_sdist
 
 mv bazel-bin/ci/tools/python/vendor_sdk/intel/ai_edge_litert_sdk_intel*.tar.gz dist/
+
+## NVIDIA SDK. A pinned sdist needs LiteRT's NVIDIA libraries for every host it
+## supports, so it is skipped while the pinned archive lacks one of them.
+BUILD_NVIDIA_SDK_SDIST=true
+if [[ -s "${PREBUILTS_PIN_FILE}" ]]; then
+  for entry in {linux_x86_64,windows_x86_64,windows_arm64}/libLiteRt{CompilerPlugin,Dispatch}_Nvidia.so; do
+    grep -q "\"${entry}\"" "${PREBUILTS_PIN_FILE}" || BUILD_NVIDIA_SDK_SDIST=false
+  done
+fi
+if [[ "${BUILD_NVIDIA_SDK_SDIST}" == "true" ]]; then
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} "${SDK_PIN_FLAGS[@]}" \
+      //ci/tools/python/vendor_sdk/nvidia:ai_edge_litert_sdk_nvidia_sdist
+
+  mv bazel-bin/ci/tools/python/vendor_sdk/nvidia/ai_edge_litert_sdk_nvidia*.tar.gz dist/
+else
+  echo "Skipping the NVIDIA SDK sdist: the pinned archive lacks LiteRT's NVIDIA libraries."
+fi
+
+## Apple Core AI SDK. Like the NVIDIA SDK sdist, it is skipped while the pinned
+## archive lacks its library.
+BUILD_APPLE_COREAI_SDK_SDIST=true
+if [[ -s "${PREBUILTS_PIN_FILE}" ]] && \
+    ! grep -q '"macos_arm64/libLiteRtDispatch_AppleCoreAI.dylib"' "${PREBUILTS_PIN_FILE}"; then
+  BUILD_APPLE_COREAI_SDK_SDIST=false
+fi
+if [[ "${BUILD_APPLE_COREAI_SDK_SDIST}" == "true" ]]; then
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} "${SDK_PIN_FLAGS[@]}" \
+      //ci/tools/python/vendor_sdk/apple_coreai:ai_edge_litert_sdk_apple_coreai_sdist
+
+  mv bazel-bin/ci/tools/python/vendor_sdk/apple_coreai/ai_edge_litert_sdk_apple_coreai*.tar.gz dist/
+else
+  echo "Skipping the Apple Core AI SDK sdist: the pinned archive lacks LiteRT's Apple Core AI dispatch library."
+fi
 
 fi  # BUILD_SDK_SDISTS
 

@@ -252,7 +252,11 @@ class InterpreterFp16 : public DelegatedInterpreter {
       auto* tensor0 = interpreter_.tensor(0);
       auto* tensor2 = interpreter_.tensor(2);
       tensor0->allocation_type = kTfLiteMmapRo;
+      tensor0->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+      tensor0->bytes = sizeof(fp16_const_);
       tensor2->allocation_type = kTfLiteMmapRo;
+      tensor2->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+      tensor2->bytes = sizeof(fp16_const_);
     }
     EXPECT_EQ(
         interpreter_.SetTensorParametersReadWrite(
@@ -272,6 +276,9 @@ class InterpreterFp16 : public DelegatedInterpreter {
     exec_plan()->data[1] = 1;
     exec_plan()->data[2] = 2;
   }
+
+ private:
+  uint16_t fp16_const_ = 0;
 };
 
 // **NOTE**: we have several interpreter instances created at global scope to
@@ -885,8 +892,14 @@ class InterpreterMultiNode : public DelegatedInterpreter {
     auto* tensor1 = interpreter_.tensor(1);
     auto* tensor2 = interpreter_.tensor(2);
     tensor0->allocation_type = kTfLiteMmapRo;
+    tensor0->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor0->bytes = sizeof(fp16_const_);
     tensor1->allocation_type = kTfLiteMmapRo;
+    tensor1->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor1->bytes = sizeof(fp16_const_);
     tensor2->allocation_type = kTfLiteMmapRo;
+    tensor2->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor2->bytes = sizeof(fp16_const_);
     EXPECT_EQ(
         interpreter_.SetTensorParametersReadWrite(
             3, TfLiteType::kTfLiteFloat32, "t3", dims, quantization, false),
@@ -914,6 +927,9 @@ class InterpreterMultiNode : public DelegatedInterpreter {
     exec_plan()->data[3] = 3;
     exec_plan()->data[4] = 4;
   }
+
+ private:
+  uint16_t fp16_const_ = 0;
 };
 
 InterpreterMultiNode* interpreter_mn =
@@ -2712,6 +2728,17 @@ TEST(ClampOperationsParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinRelu0To1,
+      /*op_version=*/1,
+      /*num_inputs=*/1,
+      /*shape=*/std::vector<int>({1, 1, 1, 1}));
+  parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
 }
 
 TEST(ConcatenationOperationParserTest, TestIsSupported) {
@@ -2755,6 +2782,109 @@ TEST(ConcatenationOperationParserTest, TestIsSupported) {
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
   context->node()->builtin_data = builtin_data;
+}
+
+TEST(ConcatenationOperationParserTest, RejectsUnquantizedIntegerConstInput) {
+  for (TfLiteType type : {kTfLiteUInt8, kTfLiteInt8, kTfLiteUInt32}) {
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->SetTensorType(1, type, kTfLiteArenaRw);
+    context->SetTensorType(2, type, kTfLiteMmapRo);
+    context->SetTensorType(3, type, kTfLiteArenaRw);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok())
+        << "Expected rejection for unquantized constant type "
+        << TfLiteTypeGetName(type);
+  }
+}
+
+TEST(ConcatenationOperationParserTest, RejectsMalformedQuantizedConstInput) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinConcatenation,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 1, 2, 2}));
+  context->ChangeTensorShape(3, {1, 1, 2, 4});
+  context->QuantizeTensor(1, kTfLiteUInt8);
+  context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+  context->tensors[2].quantization.type = kTfLiteAffineQuantization;
+  context->tensors[2].quantization.params = nullptr;
+  context->QuantizeTensor(3, kTfLiteUInt8);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ConcatenationOperationParserTest,
+     RejectsEmptyPerChannelQuantizedConstInput) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinConcatenation,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({2, 4}));
+  context->ChangeTensorShape(2, {0, 4});
+  context->ChangeTensorShape(3, {2, 4});
+  context->QuantizeTensor(1, kTfLiteUInt8);
+  context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+  context->QuantizeTensor(2, kTfLiteUInt8);
+  auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+      context->tensors[2].quantization.params);
+  TfLiteFloatArrayFree(quant_params->scale);
+  TfLiteIntArrayFree(quant_params->zero_point);
+  quant_params->scale = TfLiteFloatArrayCreate(4);
+  quant_params->zero_point = TfLiteIntArrayCreate(4);
+  for (int i = 0; i < 4; ++i) {
+    quant_params->scale->data[i] = 1.0f;
+    quant_params->zero_point->data[i] = 0;
+  }
+  quant_params->quantized_dimension = 1;
+  context->QuantizeTensor(3, kTfLiteUInt8);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ConcatenationOperationParserTest, AcceptsQuantizedAndInt32ConstInputs) {
+  {  // Quantized uint8 runtime + quantized uint8 constant -> quantized uint8.
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->QuantizeTensor(1, kTfLiteUInt8);
+    context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+    context->QuantizeTensor(2, kTfLiteUInt8);
+    context->QuantizeTensor(3, kTfLiteUInt8);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
+  {  // Int32 runtime + int32 constant -> int32.
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->SetTensorType(1, kTfLiteInt32, kTfLiteArenaRw);
+    context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+    context->SetTensorType(3, kTfLiteInt32, kTfLiteArenaRw);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
 }
 
 class Conv2DOperationParserTest : public testing::Test {
@@ -3126,6 +3256,48 @@ TEST(DequantizeOperationParserTest, TestIsSupported) {
           .ok());
 }
 
+TEST(DequantizeOperationParserTest, ParseConstSub4dShapesMatchOutputs) {
+  const std::pair<std::vector<int>, ::ml_drift::BHWC> kCases[] = {
+      {{4, 3}, ::ml_drift::BHWC(4, 1, 1, 3)},
+      {{2, 3, 4}, ::ml_drift::BHWC(2, 1, 3, 4)},
+  };
+  for (const auto& [dims, expected_shape] : kCases) {
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinDequantize, /*op_version=*/1, /*num_inputs=*/1, dims);
+    context->QuantizeTensor(1, kTfLiteInt8);
+    context->SetTensorType(1, kTfLiteInt8, kTfLiteMmapRo);
+    const int n = expected_shape.DimensionsProduct();
+    context->tensor(1)->bytes = n * sizeof(int8_t);
+    context->tensor(1)->params = {.scale = 0.5f, .zero_point = 2};
+    for (int i = 0; i < n; ++i) {
+      context->tensor(1)->data.int8[i] = static_cast<int8_t>(i);
+    }
+
+    auto parser = NewOperationParser(context->node(), context->registration(),
+                                     /*allow_quant_ops=*/true);
+    ASSERT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    ObjectReader reader(&graph, context.get(), context->node(),
+                        &tensor_to_value);
+    parser->Parse(context->node(), context->registration(), &graph, &reader);
+
+    ASSERT_EQ(graph.nodes().size(), 1);
+    const auto* attr = std::any_cast<::ml_drift::ConstTensorAttributes>(
+        &graph.nodes()[0]->operation.attributes);
+    ASSERT_NE(attr, nullptr);
+    const auto* tensor = std::get_if<::ml_drift::TensorFloat32>(&attr->tensor);
+    ASSERT_NE(tensor, nullptr);
+    ASSERT_EQ(graph.outputs().size(), 1);
+    EXPECT_EQ(tensor->shape, expected_shape);
+    EXPECT_EQ(graph.outputs()[0]->tensor.shape, tensor->shape);
+    EXPECT_FLOAT_EQ(tensor->data[0], -1.0f);
+    EXPECT_FLOAT_EQ(tensor->data[n - 1], 0.5f * (n - 3));
+  }
+}
+
 TEST(LogicalElementwiseOperationParserTest, TestIsSupported) {
   // Invalid num_inputs
   auto context = std::make_unique<StubTfLiteContext>(
@@ -3218,6 +3390,31 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  // Identical runtime inputs: DIV(x, x) -> kCopy + kDiv.
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinDiv,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->node()->inputs->data[1] = context->node()->inputs->data[0];
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kCopy));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kDiv));
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[1]->id).size(), 2);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[1]->id).size(), 1);
 }
 
 TEST(ArithmeticBinaryElementwiseOperationParserTest,
@@ -3254,6 +3451,169 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInput1DOutputUsesBhwcNotLinear) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinAdd,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({1}));
+  context->ChangeTensorShape(1, {1});
+  context->ChangeTensorShape(2, {4});
+  context->ChangeTensorShape(3, {4});
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  for (int i = 0; i < 4; ++i) {
+    context->tensors[2].data.f[i] = static_cast<float>(i);
+  }
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 1);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[0]->operation.attributes);
+  const bool is_linear = std::holds_alternative<
+      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+      attr.param);
+  EXPECT_FALSE(is_linear);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 1));
+  EXPECT_THAT(t->data, ElementsAre(0.0f, 1.0f, 2.0f, 3.0f));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInput2DSameRankMatchesOutputLayout) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinAdd,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({4, 8}));
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 1);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[0]->operation.attributes);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 8));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInputHigherRankBroadcastsRuntimeInput) {
+  // Runtime [4, 8] + Const [1, 4, 8] -> [1, 4, 8] must reshape runtime input
+  // from BHWC(4,1,1,8) to BHWC(1,1,4,8) before add.
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinAdd,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 8}));
+  context->ChangeTensorShape(1, {4, 8});
+  context->ChangeTensorShape(2, {1, 4, 8});
+  context->ChangeTensorShape(3, {1, 4, 8});
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto reshape_outputs = graph.FindOutputs(graph.nodes()[0]->id);
+  const auto add_inputs = graph.FindInputs(graph.nodes()[1]->id);
+  ASSERT_EQ(reshape_outputs.size(), 1);
+  ASSERT_EQ(add_inputs.size(), 1);
+  EXPECT_EQ(add_inputs[0]->id, reshape_outputs[0]->id);
+  EXPECT_EQ(reshape_outputs[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 4, 8));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[1]->operation.attributes);
+  EXPECT_FALSE(attr.runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInputHigherRankFirstBroadcastsRuntimeInput) {
+  // Const [1, 4, 8] - Runtime [4, 8] -> [1, 4, 8] must reshape runtime input
+  // and set runtime_tensor_is_second == true.
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinSub,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 8}));
+  context->ChangeTensorShape(1, {1, 4, 8});
+  context->ChangeTensorShape(2, {4, 8});
+  context->ChangeTensorShape(3, {1, 4, 8});
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kSub));
+  const auto reshape_outputs = graph.FindOutputs(graph.nodes()[0]->id);
+  const auto sub_inputs = graph.FindInputs(graph.nodes()[1]->id);
+  ASSERT_EQ(reshape_outputs.size(), 1);
+  ASSERT_EQ(sub_inputs.size(), 1);
+  EXPECT_EQ(sub_inputs[0]->id, reshape_outputs[0]->id);
+  EXPECT_EQ(reshape_outputs[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 4, 8));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[1]->operation.attributes);
+  EXPECT_TRUE(attr.runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
 }
 
 class FullyConnectedOperationParserTest : public testing::Test {
@@ -3777,11 +4137,14 @@ TEST(PadOperationParserTest, TestIsSupported) {
 
   // Valid with FP16 constant input[0] and FP32 output[0] (from DEQUANTIZE
   // remapping).
+  const size_t saved_fp32_bytes = context->tensor(1)->bytes;
   context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+  context->tensor(1)->bytes = 4 * 2 * sizeof(uint16_t);
   EXPECT_TRUE(
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+  context->tensor(1)->bytes = saved_fp32_bytes;
 
   // Mismatched non-FP16 constant input[0] type and FP32 output[0] is rejected.
   context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
@@ -3861,6 +4224,7 @@ TEST(PadOperationParserTest, ParseWithFp16ConstInputAsFloat32) {
       /*num_inputs=*/2,
       /*shape=*/std::vector<int>({1, 2, 2, 1}));
   context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+  context->tensor(1)->bytes = 1 * 2 * 2 * 1 * sizeof(uint16_t);
   context->ChangeTensorShape(2, {4, 2});
   context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
   context->ChangeTensorShape(3, {1, 4, 4, 1});
@@ -4211,6 +4575,277 @@ TEST(ReduceMaxOperationParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  // Both input and axes constant (e.g. softmax over constant latent buffer).
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinReduceMax,
+      /*op_version=*/1,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->ChangeTensorShape(2, {1});
+  context->tensor(2)->data.i32[0] = 2;
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  static_cast<TfLiteReducerParams*>(context->node()->builtin_data)->keep_dims =
+      true;
+  ASSERT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kConstant));
+  const std::vector<::ml_drift::Value*> reduce_inputs =
+      graph.FindInputs(graph.nodes()[0]->id);
+  ASSERT_EQ(reduce_inputs.size(), 1);
+  EXPECT_EQ(reduce_inputs[0]->tensor.shape, ::ml_drift::BHWC(1, 4, 1, 32));
+}
+
+std::unique_ptr<StubTfLiteContext> CreateConstReduceContext(
+    TfLiteBuiltinOperator op = kTfLiteBuiltinReduceMax, bool keep_dims = true) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      op,
+      /*op_version=*/1,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->ChangeTensorShape(2, {1});
+  context->tensor(2)->data.i32[0] = 2;
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  static_cast<TfLiteReducerParams*>(context->node()->builtin_data)->keep_dims =
+      keep_dims;
+  return context;
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsMismatchedTypes) {
+  std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+  std::unique_ptr<TFLiteOperationParser> parser =
+      NewOperationParser(context->node(), context->registration());
+
+  // Invalid axes type when both inputs are constant.
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  // Mismatched constant input/output types are rejected (except FP16 -> FP32).
+  context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
+  context->SetTensorType(3, kTfLiteFloat32, kTfLiteArenaRw);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputQuantizedValidation) {
+  // Quantized int8 constant requires per-tensor affine-quantized output and
+  // allow_quant_ops = true.
+  std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt8, kTfLiteMmapRo);
+  context->QuantizeTensor(1, kTfLiteInt8);
+  context->SetTensorType(3, kTfLiteInt8, kTfLiteArenaRw);
+  std::unique_ptr<TFLiteOperationParser> parser =
+      NewOperationParser(context->node(), context->registration());
+  std::unique_ptr<TFLiteOperationParser> quant_parser =
+      NewOperationParser(context->node(), context->registration(),
+                         /*allow_quant_ops=*/true);
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  context->QuantizeTensor(3, kTfLiteInt8);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+  EXPECT_OK(quant_parser->IsSupported(context.get(), context->node(),
+                                      context->registration()));
+
+  // Empty affine quantization params are rejected.
+  auto* in_quant_params = static_cast<TfLiteAffineQuantization*>(
+      context->tensor(1)->quantization.params);
+  in_quant_params->scale->size = 0;
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  // Int4 constants are rejected.
+  context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt4, kTfLiteMmapRo);
+  context->QuantizeTensor(1, kTfLiteInt4);
+  context->SetTensorType(3, kTfLiteInt4, kTfLiteArenaRw);
+  context->QuantizeTensor(3, kTfLiteInt4);
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsMalformedDataAndShape) {
+  // Misaligned / truncated constant bytes.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->bytes -= 1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Null constant data pointer.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    float* saved_ptr = context->tensor(1)->data.f;
+    context->tensor(1)->data.f = nullptr;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(1)->data.f = saved_ptr;
+  }
+  // Zero dimension.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->dims->data[2] = 0;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Dimensions whose product exceeds INT_MAX (and wraps mod 2^32).
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->dims->data[0] = 65537;
+    context->tensor(1)->dims->data[1] = 65536;
+    context->tensor(1)->dims->data[3] = 1;
+    context->tensor(1)->bytes = 65536 * sizeof(float);
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsInvalidAxes) {
+  // Null axes data pointer.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    int32_t* saved_axes_ptr = context->tensor(2)->data.i32;
+    context->tensor(2)->data.i32 = nullptr;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(2)->data.i32 = saved_axes_ptr;
+  }
+  // Negative axes dimension.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(2)->dims->data[0] = -1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Truncated axes bytes.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(2)->bytes = sizeof(int32_t) - 1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+}
+
+TEST(ReduceMaxOperationParserTest, ConstFp16InputValidationAndFp32Promotion) {
+  // FP16 constant with FP16 output requires exact FP16 byte size.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+    context->SetTensorType(3, kTfLiteFloat16, kTfLiteArenaRw);
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(1)->bytes = 1 * 4 * 1 * 32 * sizeof(uint16_t);
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
+  // FP16 constant feeding FP32 output under FP32 precision emits kFloat32
+  // constant and intermediate reshape tensor when keep_dims is false.
+  {
+    std::unique_ptr<StubTfLiteContext> context =
+        CreateConstReduceContext(kTfLiteBuiltinReduceMax, /*keep_dims=*/false);
+    context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+    context->tensor(1)->bytes = 1 * 4 * 1 * 32 * sizeof(uint16_t);
+    context->SetTensorType(3, kTfLiteFloat32, kTfLiteArenaRw);
+    context->ChangeTensorShape(3, {1, 4, 32});
+    std::unique_ptr<TFLiteOperationParser> fp32_parser =
+        NewOperationParser(context->node(), context->registration());
+    ASSERT_OK(fp32_parser->IsSupported(context.get(), context->node(),
+                                       context->registration()));
+    ::ml_drift::GraphFloat32 fp32_graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> fp32_tensor_to_value;
+    ObjectReader fp32_reader(&fp32_graph, context.get(), context->node(),
+                             &fp32_tensor_to_value,
+                             /*quant_conversion_map=*/nullptr,
+                             /*tensor_to_buffer_id_map=*/nullptr,
+                             /*shared_tensor_map=*/nullptr);
+    fp32_parser->Parse(context->node(), context->registration(), &fp32_graph,
+                       &fp32_reader);
+    ASSERT_EQ(fp32_graph.nodes().size(), 3);
+    const std::vector<::ml_drift::Value*> fp32_reduce_inputs =
+        fp32_graph.FindInputs(fp32_graph.nodes()[0]->id);
+    ASSERT_EQ(fp32_reduce_inputs.size(), 1);
+    EXPECT_EQ(fp32_reduce_inputs[0]->tensor.type,
+              ::ml_drift::DataType::kFloat32);
+    const std::vector<::ml_drift::Value*> fp32_reduce_outputs =
+        fp32_graph.FindOutputs(fp32_graph.nodes()[0]->id);
+    ASSERT_EQ(fp32_reduce_outputs.size(), 1);
+    EXPECT_EQ(fp32_reduce_outputs[0]->tensor.type,
+              ::ml_drift::DataType::kFloat32);
+  }
+}
+
+TEST(MeanOperationParserTest, RejectsInt32ConstInput) {
+  std::unique_ptr<StubTfLiteContext> mean_context =
+      CreateConstReduceContext(kTfLiteBuiltinMean, /*keep_dims=*/true);
+  mean_context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
+  mean_context->SetTensorType(3, kTfLiteInt32, kTfLiteArenaRw);
+  std::unique_ptr<TFLiteOperationParser> mean_parser =
+      NewOperationParser(mean_context->node(), mean_context->registration());
+  EXPECT_FALSE(mean_parser
+                   ->IsSupported(mean_context.get(), mean_context->node(),
+                                 mean_context->registration())
+                   .ok());
 }
 
 TEST(ReduceMinOperationParserTest, TestIsSupported) {
@@ -6214,6 +6849,290 @@ TEST(EmbeddingLookupOperationParserTest,
   }
 }
 
+class InterpreterEmbeddingLookupBlockwiseV2 : public DelegatedInterpreter {
+ public:
+  struct Spec {
+    TfLiteType weights_type = kTfLiteInt2;
+    std::vector<int> weights_dims = {100, 64};
+    std::vector<int> scale_dims = {100, 2};
+    std::vector<int> block_shape = {1, 32};
+    std::vector<int> output_dims = {10, 64};
+    size_t buffer_identifier = kTfLiteNoBufferIdentifier;
+    size_t external_buffer_id = kTfLiteNoBufferIdentifier;
+    bool include_zero_point = true;
+    bool is_constant = true;
+  };
+
+  explicit InterpreterEmbeddingLookupBlockwiseV2(const Spec& spec)
+      : DelegatedInterpreter(1) {
+    int weight_elements = 1;
+    for (int d : spec.weights_dims) weight_elements *= d;
+    int scale_elements = 1;
+    for (int d : spec.scale_dims) scale_elements *= d;
+    const int weight_bytes =
+        spec.weights_type == kTfLiteInt2
+            ? (weight_elements + 3) / 4
+            : (spec.weights_type == kTfLiteInt4 ? (weight_elements + 1) / 2
+                                                : weight_elements);
+    weights_data_.assign(weight_bytes, 0);
+    scale_data_.assign(scale_elements, 0.5f);
+    zp_data_.assign(scale_elements, -0.5f);
+
+    const int num_tensors = spec.include_zero_point ? 5 : 4;
+    const int output_idx = num_tensors - 1;
+    EXPECT_EQ(interpreter_.AddTensors(num_tensors), kTfLiteOk);
+    EXPECT_EQ(interpreter_.SetInputs({0}), kTfLiteOk);
+    EXPECT_EQ(interpreter_.SetOutputs({output_idx}), kTfLiteOk);
+
+    TfLiteRegistration reg_op{};
+    reg_op.builtin_code = kTfLiteBuiltinEmbeddingLookup;
+    reg_op.version = 6;
+    EXPECT_EQ(interpreter_.AddNodeWithParameters(
+                  /*inputs=*/{0, 1}, /*outputs=*/{output_idx},
+                  /*init_data=*/nullptr, /*init_data_size=*/0,
+                  /*builtin_data=*/nullptr, /*registration=*/&reg_op),
+              kTfLiteOk);
+
+    TfLiteQuantization no_quantization{};
+    no_quantization.type = kTfLiteNoQuantization;
+
+    EXPECT_EQ(interpreter_.SetTensorParametersReadWrite(
+                  0, TfLiteType::kTfLiteInt32, "indices", {10}, no_quantization,
+                  false),
+              kTfLiteOk);
+
+    EXPECT_EQ(
+        interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+            2, TfLiteType::kTfLiteFloat32, "scale", spec.scale_dims,
+            no_quantization, reinterpret_cast<const char*>(scale_data_.data()),
+            scale_data_.size() * sizeof(float)),
+        kTfLiteOk);
+
+    if (spec.include_zero_point) {
+      EXPECT_EQ(
+          interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+              3, TfLiteType::kTfLiteFloat32, "zero_point", spec.scale_dims,
+              no_quantization, reinterpret_cast<const char*>(zp_data_.data()),
+              zp_data_.size() * sizeof(float)),
+          kTfLiteOk);
+    }
+
+    TfLiteQuantization blockwise_quantization{};
+    blockwise_quantization.type = kTfLiteBlockwiseQuantizationV2;
+    auto* blockwise_params = static_cast<TfLiteBlockwiseQuantizationV2*>(
+        std::calloc(1, sizeof(TfLiteBlockwiseQuantizationV2)));
+    blockwise_params->scale = 2;
+    blockwise_params->zero_point =
+        spec.include_zero_point ? 3 : kTfLiteOptionalTensor;
+    blockwise_params->block_shape =
+        TfLiteIntArrayCreate(spec.block_shape.size());
+    for (size_t i = 0; i < spec.block_shape.size(); ++i) {
+      blockwise_params->block_shape->data[i] = spec.block_shape[i];
+    }
+    blockwise_quantization.params = blockwise_params;
+
+    if (spec.is_constant) {
+      EXPECT_EQ(interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+                    1, spec.weights_type, "weights", spec.weights_dims,
+                    blockwise_quantization, weights_data_.data(),
+                    weights_data_.size(), /*allocation=*/nullptr,
+                    /*sparsity=*/nullptr, spec.buffer_identifier,
+                    spec.external_buffer_id),
+                kTfLiteOk);
+    } else {
+      EXPECT_EQ(interpreter_.SetTensorParametersReadWrite(
+                    1, spec.weights_type, "weights", spec.weights_dims,
+                    blockwise_quantization, false),
+                kTfLiteOk);
+    }
+
+    EXPECT_EQ(interpreter_.SetTensorParametersReadWrite(
+                  output_idx, TfLiteType::kTfLiteFloat32, "output",
+                  spec.output_dims, no_quantization, false),
+              kTfLiteOk);
+
+    exec_plan()->data[0] = 0;
+  }
+
+ private:
+  std::vector<char> weights_data_;
+  std::vector<float> scale_data_;
+  std::vector<float> zp_data_;
+};
+
+TEST(EmbeddingLookupOperationParserTest,
+     TestIsSupportedBlockwiseV2QuantizedWeights) {
+  // 1. Shared, external, and non-shared constant 2D blockwise V2 weights are
+  // accepted across int2/int4/int8 and optional zero points.
+  for (const InterpreterEmbeddingLookupBlockwiseV2::Spec& spec : {
+           InterpreterEmbeddingLookupBlockwiseV2::Spec{
+               .weights_type = kTfLiteInt2, .buffer_identifier = 100},
+           InterpreterEmbeddingLookupBlockwiseV2::Spec{
+               .weights_type = kTfLiteInt2, .external_buffer_id = 200},
+           InterpreterEmbeddingLookupBlockwiseV2::Spec{
+               .weights_type = kTfLiteInt2, .include_zero_point = false},
+           InterpreterEmbeddingLookupBlockwiseV2::Spec{
+               .weights_type = kTfLiteInt4},
+           InterpreterEmbeddingLookupBlockwiseV2::Spec{
+               .weights_type = kTfLiteInt8},
+       }) {
+    InterpreterEmbeddingLookupBlockwiseV2 interpreter(spec);
+    auto parser =
+        NewOperationParser(interpreter.node(0), interpreter.registration(0));
+    EXPECT_OK(parser->IsSupported(interpreter.context(), interpreter.node(0),
+                                  interpreter.registration(0)));
+  }
+
+  // 2. Non-constant runtime blockwise V2 weights are rejected.
+  {
+    InterpreterEmbeddingLookupBlockwiseV2 interpreter({.is_constant = false});
+    auto parser =
+        NewOperationParser(interpreter.node(0), interpreter.registration(0));
+    EXPECT_THAT(parser->IsSupported(interpreter.context(), interpreter.node(0),
+                                    interpreter.registration(0)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // 3. 4D [O, 1, 1, I] blockwise V2 weights pass generic 4D checks but must be
+  // rejected by the 2D blockwise V2 check.
+  {
+    InterpreterEmbeddingLookupBlockwiseV2 interpreter({
+        .weights_dims = {1, 1, 1, 64},
+        .scale_dims = {1, 1, 1, 2},
+        .block_shape = {1, 1, 1, 32},
+        .output_dims = {10, 1, 1, 64},
+        .buffer_identifier = 100,
+    });
+    auto parser =
+        NewOperationParser(interpreter.node(0), interpreter.registration(0));
+    EXPECT_THAT(parser->IsSupported(interpreter.context(), interpreter.node(0),
+                                    interpreter.registration(0)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Expected 2D weights")));
+  }
+
+  // 4. Uneven blocks are rejected.
+  {
+    InterpreterEmbeddingLookupBlockwiseV2 interpreter({
+        .weights_dims = {100, 65},
+        .scale_dims = {100, 3},
+        .block_shape = {1, 32},
+        .output_dims = {10, 65},
+        .buffer_identifier = 100,
+    });
+    auto parser =
+        NewOperationParser(interpreter.node(0), interpreter.registration(0));
+    EXPECT_THAT(parser->IsSupported(interpreter.context(), interpreter.node(0),
+                                    interpreter.registration(0)),
+                StatusIs(absl::StatusCode::kUnimplemented));
+  }
+
+  // 5. Grouped blocks whose channel block size is not a multiple of 4 are
+  // rejected (prevents GPU division by zero / OOB scale reads).
+  for (const auto& [dim, block] : std::vector<std::pair<int, int>>{{4, 2},
+                                                                   {6, 3}}) {
+    InterpreterEmbeddingLookupBlockwiseV2 interpreter({
+        .weights_dims = {100, dim},
+        .scale_dims = {100, dim / block},
+        .block_shape = {1, block},
+        .output_dims = {10, dim},
+        .buffer_identifier = 100,
+    });
+    auto parser =
+        NewOperationParser(interpreter.node(0), interpreter.registration(0));
+    EXPECT_THAT(parser->IsSupported(interpreter.context(), interpreter.node(0),
+                                    interpreter.registration(0)),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr("multiple of 4")));
+  }
+}
+
+TEST(ModelBuilderTest, BuildModel_EmbeddingLookupBlockwiseV2Quantized) {
+  for (bool share_weights : {true, false}) {
+    for (int block_cols : {32, 64}) {
+      auto interpreter_holder =
+          std::make_unique<InterpreterEmbeddingLookupBlockwiseV2>(
+              InterpreterEmbeddingLookupBlockwiseV2::Spec{
+                  .weights_dims = {100, 64},
+                  .scale_dims = {100, 64 / block_cols},
+                  .block_shape = {1, block_cols},
+                  .output_dims = {10, 64},
+                  .buffer_identifier =
+                      share_weights ? 100 : kTfLiteNoBufferIdentifier,
+              });
+      static InterpreterEmbeddingLookupBlockwiseV2* interpreter = nullptr;
+      interpreter = interpreter_holder.get();
+      TfLiteContext* context = interpreter->context();
+
+      ::ml_drift::GraphFloat32 graph;
+      TfLiteDelegateParams params;
+      params.nodes_to_replace = TfLiteIntArrayCreate(1);
+      params.nodes_to_replace->data[0] = 0;
+      params.input_tensors = TfLiteIntArrayCreate(1);
+      params.input_tensors->data[0] = 0;
+      params.output_tensors = TfLiteIntArrayCreate(1);
+      params.output_tensors->data[0] = 4;
+
+      context->GetExecutionPlan = [](struct TfLiteContext*,
+                                     TfLiteIntArray** execution_plan) {
+        *execution_plan = interpreter->exec_plan();
+        return kTfLiteOk;
+      };
+      context->GetNodeAndRegistration = [](struct TfLiteContext*,
+                                           int node_index, TfLiteNode** node,
+                                           TfLiteRegistration** registration) {
+        *node = interpreter->node(node_index);
+        *registration = interpreter->registration(node_index);
+        return kTfLiteOk;
+      };
+
+      SharedConstTensorsMap shared_tensors;
+      TensorIndexToBufferIdMap tensor_to_buffer_id_map;
+      if (share_weights) {
+        tensor_to_buffer_id_map[1] = 100;
+      }
+
+      EXPECT_OK(BuildFinalModel(
+          context, &params, /*options=*/{}, &graph,
+          /*quant_conversion_map=*/nullptr,
+          share_weights ? &shared_tensors : nullptr,
+          share_weights ? &tensor_to_buffer_id_map : nullptr,
+          /*tensor_to_external_buffer_id_map=*/nullptr));
+
+      ASSERT_EQ(graph.nodes().size(), 1);
+      EXPECT_EQ(
+          ::ml_drift::OperationTypeFromString(graph.nodes()[0]->operation.type),
+          ::ml_drift::OperationType::kEmbeddingLookup);
+
+      const auto attr = std::any_cast<::ml_drift::EmbeddingLookupAttributes>(
+          graph.nodes()[0]->operation.attributes);
+      EXPECT_EQ(attr.weights_type,
+                ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2);
+      EXPECT_EQ(attr.original_weights_shape, ::ml_drift::OHWI(100, 1, 1, 64));
+      const ::ml_drift::OHWI expected_scale_shape(100, 1, 1, 64 / block_cols);
+      if (share_weights) {
+        EXPECT_EQ(attr.scale_zp_shape, expected_scale_shape);
+        ASSERT_EQ(shared_tensors.size(), 1);
+        const auto shared_tensor_info = shared_tensors.begin()->second;
+        EXPECT_EQ(shared_tensor_info.tflite_tensor_id, 1);
+        EXPECT_EQ(shared_tensor_info.global_id, 100);
+      } else {
+        EXPECT_EQ(attr.weights_scale.shape, expected_scale_shape);
+        EXPECT_EQ(attr.weights_scale.data.size(),
+                  expected_scale_shape.DimensionsProduct());
+        EXPECT_EQ(attr.weights_zero_point.shape, expected_scale_shape);
+        EXPECT_EQ(attr.weights_zero_point.data.size(),
+                  expected_scale_shape.DimensionsProduct());
+      }
+
+      TfLiteIntArrayFree(params.nodes_to_replace);
+      TfLiteIntArrayFree(params.input_tensors);
+      TfLiteIntArrayFree(params.output_tensors);
+      interpreter = nullptr;
+    }
+  }
+}
+
 enum class NormType { kGroupNorm, kLayerNorm };
 
 struct CompositeLayerOrGroupNormParserInput {
@@ -6882,6 +7801,214 @@ TEST(ModelBuilderTest, DequantizeAndQuantizeFp16CastsAndValidation) {
 
     TfLiteIntArrayFree(node.inputs);
     TfLiteIntArrayFree(node.outputs);
+  }
+}
+
+TEST(ModelBuilderTest, BuildModelFp16QuantizedActivationPromotionAndGuards) {
+  auto make_affine_quant = [](float scale_val, int zp_val) {
+    TfLiteQuantization q = {};
+    q.type = kTfLiteAffineQuantization;
+    auto* params = static_cast<TfLiteAffineQuantization*>(
+        std::calloc(1, sizeof(TfLiteAffineQuantization)));
+    params->scale = TfLiteFloatArrayCreate(1);
+    params->scale->data[0] = scale_val;
+    params->zero_point = TfLiteIntArrayCreate(1);
+    params->zero_point->data[0] = zp_val;
+    q.params = params;
+    return q;
+  };
+
+  struct BuiltGraphResult {
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, int> quant_conversion_map;
+    SharedConstTensorsMap shared_tensors;
+  };
+
+  // Builds QUANTIZE(t0 -> t1) -> FULLY_CONNECTED(t1, t2 -> t3) ->
+  // DEQUANTIZE(t3 -> t4) through BuildModel into `out`.
+  auto run_fc_build = [&](TfLiteType boundary_type, float act_scale,
+                          float weight_scale, bool provide_shared_tensors,
+                          const TensorIndexToBufferIdMap* buffer_map,
+                          const TensorIndexToExternalBufferIdMap* external_map,
+                          BuiltGraphResult& out) -> absl::Status {
+    tflite::Interpreter interpreter;
+    if (interpreter.AddTensors(5) != kTfLiteOk ||
+        interpreter.SetInputs({0}) != kTfLiteOk ||
+        interpreter.SetOutputs({4}) != kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(0, boundary_type, "in", {1, 4},
+                                                 TfLiteQuantization{}) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            1, kTfLiteInt8, "q_in", {1, 4}, make_affine_quant(act_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            2, kTfLiteInt8, "w", {4, 4}, make_affine_quant(weight_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            3, kTfLiteInt8, "q_out", {1, 4}, make_affine_quant(act_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            4, boundary_type, "out", {1, 4}, TfLiteQuantization{}) !=
+            kTfLiteOk) {
+      return absl::InternalError("Failed to set up the TFLite interpreter.");
+    }
+
+    TfLiteNode nodes[3] = {};
+    TfLiteRegistration regs[3] = {};
+    TfLiteFullyConnectedParams fc_params = {};
+    fc_params.activation = kTfLiteActNone;
+
+    nodes[0].inputs = TfLiteIntArrayCreate(1);
+    nodes[0].inputs->data[0] = 0;
+    nodes[0].outputs = TfLiteIntArrayCreate(1);
+    nodes[0].outputs->data[0] = 1;
+    regs[0].builtin_code = kTfLiteBuiltinQuantize;
+    regs[0].version = 4;
+
+    nodes[1].inputs = TfLiteIntArrayCreate(2);
+    nodes[1].inputs->data[0] = 1;
+    nodes[1].inputs->data[1] = 2;
+    nodes[1].outputs = TfLiteIntArrayCreate(1);
+    nodes[1].outputs->data[0] = 3;
+    nodes[1].builtin_data = &fc_params;
+    regs[1].builtin_code = kTfLiteBuiltinFullyConnected;
+    regs[1].version = 9;
+
+    nodes[2].inputs = TfLiteIntArrayCreate(1);
+    nodes[2].inputs->data[0] = 3;
+    nodes[2].outputs = TfLiteIntArrayCreate(1);
+    nodes[2].outputs->data[0] = 4;
+    regs[2].builtin_code = kTfLiteBuiltinDequantize;
+    regs[2].version = 6;
+
+    struct NodeTable {
+      TfLiteNode* nodes;
+      TfLiteRegistration* regs;
+    } table = {nodes, regs};
+
+    TfLiteContext* context = interpreter.primary_subgraph().context();
+    TfLiteContext ctx_copy = *context;
+    // Redirect GetNodeAndRegistration via a thread-local pointer so ctx_copy's
+    // impl_ stays valid for Subgraph::AddTensors inside ReadNonConstantTensor.
+    static thread_local NodeTable* current_table = nullptr;
+    current_table = &table;
+    ctx_copy.GetNodeAndRegistration = [](TfLiteContext*, int node_index,
+                                         TfLiteNode** node,
+                                         TfLiteRegistration** reg) {
+      *node = &current_table->nodes[node_index];
+      *reg = &current_table->regs[node_index];
+      return kTfLiteOk;
+    };
+
+    TfLiteDelegateParams params = {};
+    params.nodes_to_replace = TfLiteIntArrayCreate(3);
+    params.nodes_to_replace->data[0] = 0;
+    params.nodes_to_replace->data[1] = 1;
+    params.nodes_to_replace->data[2] = 2;
+    params.input_tensors = TfLiteIntArrayCreate(1);
+    params.input_tensors->data[0] = 0;
+    params.output_tensors = TfLiteIntArrayCreate(1);
+    params.output_tensors->data[0] = 4;
+
+    const absl::Status status =
+        BuildModel(&ctx_copy, &params, /*options=*/{}, &out.graph,
+                   &out.quant_conversion_map,
+                   provide_shared_tensors ? &out.shared_tensors : nullptr,
+                   buffer_map, external_map);
+    current_table = nullptr;
+
+    TfLiteIntArrayFree(params.nodes_to_replace);
+    TfLiteIntArrayFree(params.input_tensors);
+    TfLiteIntArrayFree(params.output_tensors);
+    for (int i = 0; i < 3; ++i) {
+      TfLiteIntArrayFree(nodes[i].inputs);
+      TfLiteIntArrayFree(nodes[i].outputs);
+    }
+    return status;
+  };
+
+  // 1. Shared buffer map only (with shared_tensors != nullptr): non-const INT8
+  // weight is treated as shared, so activations promote to FP16 with no kCast.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    for (const ::ml_drift::Node* node : res.graph.nodes()) {
+      EXPECT_NE(::ml_drift::OperationTypeFromString(node->operation.type),
+                ::ml_drift::OperationType::kCast);
+    }
+    int fp16_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_values;
+      }
+    }
+    EXPECT_EQ(fp16_quant_values, 2);
+  }
+
+  // 2. External buffer map only (with shared_tensors != nullptr): activations
+  // promote to FP16 with no kCast.
+  {
+    BuiltGraphResult res;
+    TensorIndexToExternalBufferIdMap external_map = {{2, 200}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true,
+                           /*buffer_map=*/nullptr, &external_map, res));
+    for (const ::ml_drift::Node* node : res.graph.nodes()) {
+      EXPECT_NE(::ml_drift::OperationTypeFromString(node->operation.type),
+                ::ml_drift::OperationType::kCast);
+    }
+    int fp16_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_values;
+      }
+    }
+    EXPECT_EQ(fp16_quant_values, 2);
+  }
+
+  // 3. shared_tensors == nullptr disables sharing (matching
+  // ObjectReader::SharingEnabled()), so the tiny-scale non-const weight falls
+  // back to runtime and taints activations to DataType::kFloat32.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/false, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    int fp32_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat32);
+        ++fp32_quant_values;
+      }
+    }
+    EXPECT_EQ(fp32_quant_values, 3);
+  }
+
+  // 4. FP32 boundary falls back to DataType::kFloat32.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat32, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    int fp32_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat32);
+        ++fp32_quant_values;
+      }
+    }
+    EXPECT_EQ(fp32_quant_values, 2);
   }
 }
 

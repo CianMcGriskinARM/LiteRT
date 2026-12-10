@@ -14,7 +14,11 @@
 
 #include "litert/core/model/ops/gather.h"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,15 +29,21 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/ops/test_util.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "litert/test/matchers.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::internal {
 namespace {
 
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::litert::IsError;
+using ::testing::litert::IsOk;
 
 TEST(GatherOpTest, SimpleGatherAxis0) {
   LiteRtOpT op;
@@ -414,6 +424,384 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<GatherOutputCountErrorCase>& info) {
       return info.param.test_name;
     });
+
+TEST(GatherOpTest, ReferenceGatherNdCopiesIndexedRowSlices) {
+  static constexpr std::array<int32_t, 6> kParams = {10, 11, 20, 21, 30, 31};
+  static constexpr std::array<int32_t, 2> kParamsDims = {3, 2};
+  static constexpr std::array<int32_t, 2> kIndices = {2, 0};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {2, 1};
+  std::array<int32_t, 4> out = {-1, -1, -1, -1};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  kParams.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 2, out.data())),
+              IsOk());
+
+  EXPECT_THAT(out, ElementsAre(30, 31, 10, 11));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdCopiesScalarsWithInt64Indices) {
+  static constexpr std::array<float, 6> kParams = {1.0f, 2.0f, 3.0f,
+                                                   4.0f, 5.0f, 6.0f};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 3};
+  static constexpr std::array<int64_t, 4> kIndices = {1, 2, 0, 1};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {2, 2};
+  std::array<float, 2> out = {-1.0f, -1.0f};
+
+  EXPECT_THAT((ReferenceGatherNd<float, int64_t>(
+                  kParams.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 2, out.data())),
+              IsOk());
+
+  EXPECT_THAT(out, ElementsAre(6.0f, 2.0f));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdRankOneIndicesProducesRankZeroScalar) {
+  static constexpr std::array<int32_t, 6> kParams = {10, 11, 12, 20, 21, 22};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 3};
+  static constexpr std::array<int32_t, 2> kIndices = {1, 2};
+  static constexpr std::array<int32_t, 1> kIndicesDims = {2};
+  int32_t out = -1;
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  kParams.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 1, &out)),
+              IsOk());
+  EXPECT_EQ(out, 22);
+}
+
+TEST(GatherOpTest, ReferenceGatherNdInt16IndicesHandleParamsDimAboveInt16Max) {
+  // Regression test: narrowing `params_dims[0] = 40000` to `int16_t` wraps
+  // negative and would erroneously treat valid index `100` as out-of-bounds.
+  std::vector<int32_t> params(40000, 0);
+  params[100] = 777;
+  static constexpr std::array<int32_t, 2> kParamsDims = {40000, 1};
+  static constexpr std::array<int16_t, 2> kIndices = {100, -1};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {2, 1};
+  std::array<int32_t, 2> out = {-9, -9};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int16_t>(
+                  params.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 2, out.data())),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(777, 0));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdOutOfBoundsZeroFillsSlice) {
+  static constexpr std::array<int32_t, 4> kParams = {10, 11, 20, 21};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 2};
+  static constexpr std::array<int32_t, 3> kIndices = {-1, 2, 1};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {3, 1};
+  std::array<int32_t, 6> out = {99, 99, 99, 99, 99, 99};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  kParams.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 2, out.data())),
+              IsOk());
+
+  EXPECT_THAT(out, ElementsAre(0, 0, 0, 0, 20, 21));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdEmptyParamsWithNonEmptyOutputZeroFills) {
+  static constexpr std::array<int32_t, 2> kParamsDims = {0, 2};
+  static constexpr std::array<int32_t, 1> kIndices = {0};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {1, 1};
+  std::array<int32_t, 2> out = {99, 99};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  /*params_data=*/nullptr, kParamsDims.data(), 2,
+                  kIndices.data(), kIndicesDims.data(), 2, out.data())),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(0, 0));
+}
+
+struct ReferenceGatherNdInvalidShapeCase {
+  std::string test_name;
+  std::vector<int32_t> params_dims = {2, 2};
+  int params_rank = 2;
+  std::vector<int32_t> indices = {0};
+  std::vector<int32_t> indices_dims = {1, 1};
+  int indices_rank = 2;
+};
+
+using ReferenceGatherNdInvalidShapeTest =
+    ::testing::TestWithParam<ReferenceGatherNdInvalidShapeCase>;
+
+TEST_P(ReferenceGatherNdInvalidShapeTest, LeavesOutputUntouchedOnInvalidArgs) {
+  const ReferenceGatherNdInvalidShapeCase& test_case = GetParam();
+  static constexpr std::array<int32_t, 4> kParams = {10, 11, 20, 21};
+  std::array<int32_t, 2> out = {-7, -7};
+
+  EXPECT_THAT(
+      (ReferenceGatherNd<int32_t, int32_t>(
+          kParams.data(), test_case.params_dims.data(), test_case.params_rank,
+          test_case.indices.data(), test_case.indices_dims.data(),
+          test_case.indices_rank, out.data())),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out, Each(-7));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceGatherNdInvalidShapeTests, ReferenceGatherNdInvalidShapeTest,
+    ::testing::Values(
+        ReferenceGatherNdInvalidShapeCase{.test_name = "ZeroParamsRank",
+                                          .params_rank = 0},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "NegativeParamsRank",
+                                          .params_rank = -1},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "ZeroIndicesRank",
+                                          .indices_rank = 0},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "NegativeIndicesRank",
+                                          .indices_rank = -1},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "ZeroIndexDepth",
+                                          .indices_dims = {1, 0}},
+        ReferenceGatherNdInvalidShapeCase{
+            .test_name = "IndexDepthExceedsParamsRank", .indices_dims = {1, 3}},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "NegativeParamsDim",
+                                          .params_dims = {2, -1}},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "NegativeIndicesDim",
+                                          .indices_dims = {-1, 1}},
+        ReferenceGatherNdInvalidShapeCase{
+            .test_name = "NumSlicesOverflow",
+            .indices_dims = {65536, 65536, 65536, 65536, 1},
+            .indices_rank = 5},
+        ReferenceGatherNdInvalidShapeCase{
+            .test_name = "SliceSizeOverflow",
+            .params_dims = {1, 65536, 65536, 65536, 65536},
+            .params_rank = 5},
+        ReferenceGatherNdInvalidShapeCase{.test_name = "OutputOnlyOverflow",
+                                          .params_dims = {2, 1 << 24},
+                                          .params_rank = 2,
+                                          .indices_dims = {1 << 20, 1 << 20, 1},
+                                          .indices_rank = 3},
+        ReferenceGatherNdInvalidShapeCase{
+            .test_name = "TotalParamsOverflow",
+            .params_dims = {65536, 65536, 65536, 65536, 1},
+            .params_rank = 5,
+            .indices = {0, 0, 0, 0},
+            .indices_dims = {1, 4}},
+        ReferenceGatherNdInvalidShapeCase{
+            .test_name = "ParamsStridesOverflow",
+            .params_dims = {1, 65536, 65536, 65536, 65536, 1},
+            .params_rank = 6,
+            .indices = {0, 0, 0, 0, 0},
+            .indices_dims = {1, 5}}),
+    [](const ::testing::TestParamInfo<ReferenceGatherNdInvalidShapeCase>&
+           info) { return info.param.test_name; });
+
+TEST(GatherOpTest, ReferenceGatherNdEmptyIndicesIsNoOp) {
+  static constexpr std::array<int32_t, 4> kParams = {10, 11, 20, 21};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 2};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {0, 1};
+  std::array<int32_t, 2> out = {-7, -7};
+
+  EXPECT_THAT(
+      (ReferenceGatherNd<int32_t, int32_t>(
+          kParams.data(), kParamsDims.data(), 2,
+          /*indices_data=*/nullptr, kIndicesDims.data(), 2, out.data())),
+      IsOk());
+
+  EXPECT_THAT(out, Each(-7));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdZeroSliceSizeIsNoOp) {
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 0};
+  static constexpr std::array<int32_t, 1> kIndices = {0};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {1, 1};
+  std::array<int32_t, 2> out = {-7, -7};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  /*params_data=*/nullptr, kParamsDims.data(), 2,
+                  kIndices.data(), kIndicesDims.data(), 2, out.data())),
+              IsOk());
+
+  EXPECT_THAT(out, Each(-7));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdNullIndicesDataLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kParams = {10, 11, 20, 21};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 2};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {1, 1};
+  std::array<int32_t, 2> out = {-7, -7};
+
+  EXPECT_THAT(
+      (ReferenceGatherNd<int32_t, int32_t>(
+          kParams.data(), kParamsDims.data(), 2,
+          /*indices_data=*/nullptr, kIndicesDims.data(), 2, out.data())),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out, Each(-7));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdNullParamsDataLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 2};
+  // Slice 0 is out-of-bounds and slice 1 is in-bounds: upfront validation must
+  // reject null params without zero-filling slice 0.
+  static constexpr std::array<int32_t, 2> kIndices = {-1, 0};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {2, 1};
+  std::array<int32_t, 4> out = {-7, -7, -7, -7};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  /*params_data=*/nullptr, kParamsDims.data(), 2,
+                  kIndices.data(), kIndicesDims.data(), 2, out.data())),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out, Each(-7));
+}
+
+TEST(GatherOpTest, ReferenceGatherNdNullOutputDataReturnsInvalidArgument) {
+  static constexpr std::array<int32_t, 4> kParams = {10, 11, 20, 21};
+  static constexpr std::array<int32_t, 2> kParamsDims = {2, 2};
+  static constexpr std::array<int32_t, 1> kIndices = {0};
+  static constexpr std::array<int32_t, 2> kIndicesDims = {1, 1};
+
+  EXPECT_THAT((ReferenceGatherNd<int32_t, int32_t>(
+                  kParams.data(), kParamsDims.data(), 2, kIndices.data(),
+                  kIndicesDims.data(), 2, /*output_data=*/nullptr)),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TflOptions MakeGatherOptions(int32_t axis, int32_t batch_dims = 0) {
+  auto options = std::make_unique<tflite::GatherOptionsT>();
+  options->axis = axis;
+  options->batch_dims = batch_dims;
+  TflOptions tfl_options;
+  tfl_options.type = tflite::BuiltinOptions_GatherOptions;
+  tfl_options.value = options.release();
+  return tfl_options;
+}
+
+TEST(GatherOpTest, GatherBatchDimsAndTypes) {
+  using TD = MockShapeInferenceContext::TensorData;
+  constexpr LiteRtElementType kF32 = kLiteRtElementTypeFloat32;
+  constexpr LiteRtElementType kI16 = kLiteRtElementTypeInt16;
+  constexpr LiteRtElementType kI32 = kLiteRtElementTypeInt32;
+  constexpr LiteRtElementType kStr = kLiteRtElementTypeTfString;
+
+  for (int32_t batch_dims : {1, -1}) {
+    MockShapeInferenceContext ctx(kLiteRtOpCodeTflGather,
+                                  {{{2, 3, 4}, {}, kF32}, {{2, 5}, {}, kI32}},
+                                  MakeGatherOptions(/*axis=*/1, batch_dims));
+    InferenceResult result;
+    ASSERT_EQ(InferGather(ctx, result), kLiteRtStatusOk);
+    EXPECT_THAT(result.output_shapes[0], ElementsAre(2, 5, 4));
+  }
+
+  MockShapeInferenceContext str_1d(kLiteRtOpCodeTflGather,
+                                   {{{4}, {}, kStr}, {{2}, {}, kI16}},
+                                   MakeGatherOptions(/*axis=*/0));
+  InferenceResult str_res;
+  ASSERT_EQ(InferGather(str_1d, str_res), kLiteRtStatusOk);
+  EXPECT_THAT(str_res.output_shapes[0], ElementsAre(2));
+
+  struct ErrCase {
+    const char* name;
+    TD input;
+    TD indices;
+    int32_t axis;
+    int32_t batch_dims;
+  };
+  const std::vector<ErrCase> err_cases = {
+      {"BatchGtAxis", {{2, 3, 4}, {}, kF32}, {{2, 3}, {}, kI32}, 1, 2},
+      {"BatchMismatch", {{2, 3, 4}, {}, kF32}, {{5, 2}, {}, kI32}, 1, 1},
+      {"BatchUnderflow",
+       {{2, 3, 4}, {}, kF32},
+       {{2, 5}, {}, kI32},
+       1,
+       std::numeric_limits<int32_t>::min()},
+      {"FloatIndices", {{2, 3}, {}, kF32}, {{2}, {}, kF32}, 0, 0},
+      {"String2D", {{2, 3}, {}, kStr}, {{2}, {}, kI32}, 0, 0},
+      {"BadNegDim", {{-2, 3}, {}, kF32}, {{-2}, {}, kI32}, 1, 1},
+  };
+  for (const auto& tc : err_cases) {
+    SCOPED_TRACE(tc.name);
+    MockShapeInferenceContext ctx(kLiteRtOpCodeTflGather,
+                                  {tc.input, tc.indices},
+                                  MakeGatherOptions(tc.axis, tc.batch_dims));
+    InferenceResult result;
+    EXPECT_EQ(InferGather(ctx, result), kLiteRtStatusErrorInvalidArgument);
+  }
+}
+
+TEST(GatherOpTest, PropagatesInt32AndInt64Data) {
+  constexpr LiteRtElementType kI32 = kLiteRtElementTypeInt32;
+  constexpr LiteRtElementType kI64 = kLiteRtElementTypeInt64;
+  auto expect_i32 = [](const InferenceResult& res,
+                       const std::vector<int32_t>& want) {
+    ASSERT_TRUE(res.propagated_data.count(0));
+    const std::vector<uint8_t>& bytes = res.propagated_data.at(0);
+    ASSERT_EQ(bytes.size(), want.size() * sizeof(int32_t));
+    std::vector<int32_t> got(want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+      std::memcpy(&got[i], bytes.data() + i * sizeof(int32_t), sizeof(int32_t));
+    }
+    EXPECT_EQ(got, want);
+  };
+
+  {
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflGather,
+        {MakeTensorData<int32_t>({3}, {2, 16, 64}, kI32),
+         MakeTensorData<int32_t>({2}, {0, 2}, kI32)},
+        MakeGatherOptions(0));
+    InferenceResult res;
+    ASSERT_EQ(InferGather(ctx, res), kLiteRtStatusOk);
+    EXPECT_THAT(res.output_shapes[0], ElementsAre(2));
+    expect_i32(res, {2, 64});
+  }
+  {
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflGather,
+        {MakeTensorData<int32_t>({3}, {2, 16, 64}, kI32),
+         MakeTensorData<int64_t>({2}, {2, 0}, kI64)},
+        MakeGatherOptions(0));
+    InferenceResult res;
+    ASSERT_EQ(InferGather(ctx, res), kLiteRtStatusOk);
+    EXPECT_THAT(res.output_shapes[0], ElementsAre(2));
+    expect_i32(res, {64, 2});
+  }
+  {
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflGather,
+        {MakeTensorData<int64_t>({3}, {10, 20, 30}, kI64),
+         MakeTensorData<int32_t>({}, {1}, kI32)},
+        MakeGatherOptions(0));
+    InferenceResult res;
+    ASSERT_EQ(InferGather(ctx, res), kLiteRtStatusOk);
+    EXPECT_TRUE(res.output_shapes[0].empty());
+    ASSERT_TRUE(res.propagated_data.count(0));
+    ASSERT_EQ(res.propagated_data[0].size(), sizeof(int64_t));
+    int64_t out = 0;
+    std::memcpy(&out, res.propagated_data[0].data(), sizeof(out));
+    EXPECT_EQ(out, 20);
+  }
+  // Batched gather with outer and inner dims: [2, 1, 2, 2], idx [2, 1],
+  // axis=2, batch_dims=1 -> [2, 1, 1, 2].
+  {
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflGather,
+        {MakeTensorData<int32_t>({2, 1, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8}, kI32),
+         MakeTensorData<int32_t>({2, 1}, {1, 0}, kI32)},
+        MakeGatherOptions(/*axis=*/2, /*batch_dims=*/1));
+    InferenceResult res;
+    ASSERT_EQ(InferGather(ctx, res), kLiteRtStatusOk);
+    EXPECT_THAT(res.output_shapes[0], ElementsAre(2, 1, 1, 2));
+    expect_i32(res, {3, 4, 5, 6});
+  }
+  // OOB index and dynamic input dim skip propagation without failing inference.
+  for (const auto& [in_shape, idx] :
+       std::vector<std::pair<Dims, int32_t>>{{{3}, 5}, {{-1}, 0}}) {
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflGather,
+        {MakeTensorData<int32_t>(in_shape, {2, 16, 64}, kI32),
+         MakeTensorData<int32_t>({1}, {idx}, kI32)},
+        MakeGatherOptions(0));
+    InferenceResult res;
+    ASSERT_EQ(InferGather(ctx, res), kLiteRtStatusOk);
+    EXPECT_THAT(res.output_shapes[0], ElementsAre(1));
+    EXPECT_TRUE(res.propagated_data.empty());
+  }
+}
 
 }  // namespace
 }  // namespace litert::internal

@@ -21,6 +21,8 @@ cc_library(
         "dot.h",
         "elementwise.cc",
         "elementwise.h",
+        "gated_delta.cc",
+        "gated_delta.h",
         "moe.cc",
         "moe.h",
         "pooling.cc",
@@ -42,7 +44,6 @@ cc_library(
         "//tflite:minimal_logging",
         "//tflite/core:subgraph",
         "//tflite/core/c:common",
-        "//tflite/delegates/utils:simple_delegate",
         "//tflite/kernels:kernel_util",
         "//tflite/types:half",
         "@XNNPACK//ynnpack",
@@ -93,7 +94,58 @@ cc_test(
         ":attention_model",
         ":ynnpack_delegate",
         "//tflite/c:common",
+        "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_library(
+    name = "gated_delta_model",
+    testonly = True,
+    srcs = ["gated_delta_model.cc"],
+    hdrs = ["gated_delta_model.h"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tflite:framework",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
+        "//tflite/types:half",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_binary(
+    name = "gated_delta_bench",
+    testonly = True,
+    srcs = ["gated_delta_bench.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":gated_delta_model",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/schema:schema_fbs",
+        "@com_google_benchmark//:benchmark_main",
+        "@eigen_archive//:eigen3",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_test",
+    srcs = ["gated_delta_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":gated_delta_model",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -107,9 +159,12 @@ cc_test(
         "//tflite:framework",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
+        "//tflite/core/api:op_resolver",
+        "//tflite/kernels:kernel_util",
         "//tflite/kernels:test_util",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_googletest//:gtest_main",
         "@eigen_archive//:eigen3",
         "@flatbuffers//:runtime_cc",

@@ -42,6 +42,9 @@ enum class BackendType {
   kLpaiBackend,
 };
 
+// Returns the QNN IR backend name string for use in targetBackendOption.
+const char* BackendTypeToIrName(BackendType type);
+
 enum class HtpPerformanceMode {
   kDefault = 0,
   kSustainedHighPerformance = 1,
@@ -204,6 +207,9 @@ class Options {
   void SetHtpDlbcWeights(bool htp_dlbc_weights);
   bool GetHtpDlbcWeights() const;
 
+  void SetTensorDumpDir(absl::string_view tensor_dump_dir);
+  absl::string_view GetTensorDumpDir() const;
+
   void SetHtpPerformanceMode(HtpPerformanceMode htp_performance_mode);
   HtpPerformanceMode GetHtpPerformanceMode() const;
 
@@ -302,6 +308,9 @@ class Options {
   void SetLpaiCoreSelection(std::uint32_t lpai_core_selection);
   std::uint32_t GetLpaiCoreSelection() const;
 
+  void SetLpaiPrepareConfig(absl::string_view lpai_prepare_config);
+  absl::string_view GetLpaiPrepareConfig() const;
+
   // Directory where CPU host QNN shared libraries are located. If not set,
   // falls back to plugin directory and system loader paths.
   void SetQnnLibDir(absl::string_view qnn_lib_dir);
@@ -334,6 +343,7 @@ class Options {
   DspPdSession dsp_pd_session_ = DspPdSession::kUnsigned;
   DspEncoding dsp_encoding_ = DspEncoding::kStatic;
   std::vector<std::int32_t> dump_tensor_ids_;
+  std::string tensor_dump_dir_;
   std::string ir_json_dir_;
   std::string dlc_dir_;
   std::string graph_transform_;
@@ -360,6 +370,7 @@ class Options {
   LpaiCoreAffinityType lpai_core_affinity_type_ =
       LpaiCoreAffinityType::kDefault;
   std::uint32_t lpai_core_selection_ = 0;
+  std::string lpai_prepare_config_;
   std::string qnn_lib_dir_;
   std::string dsp_skel_dir_;
 };

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -35,17 +36,50 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace {
 
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* prev = std::getenv(name_)) {
+      had_previous_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr) {
+      setenv(name_, value, 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (had_previous_) {
+      setenv(name_, previous_.c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  const char* name_;
+  bool had_previous_ = false;
+  std::string previous_;
+};
+
 class CompilerAotTest : public testing::Test {
  protected:
   void SetUp() override {
     const char* root = std::getenv("TEST_TMPDIR");
-    ASSERT_NE(root, nullptr);
-    std::string pattern = std::string(root) + "/nvidia-aot-XXXXXX";
+    const std::filesystem::path base_dir =
+        (root != nullptr && root[0] != '\0')
+            ? std::filesystem::path(root)
+            : std::filesystem::temp_directory_path();
+    std::string pattern = (base_dir / "nvidia-aot-XXXXXX").string();
     ASSERT_NE(mkdtemp(pattern.data()), nullptr);
     directory_ = pattern;
     source_ = directory_ / "model.bin";
@@ -187,6 +221,60 @@ class CompilerAotTest : public testing::Test {
     }
     graph.Outputs().push_back(value);
     return graph;
+  }
+
+  // A position preamble as a graph with QSA composites holds it
+  // (qsa_position_preamble.h), over 16 KiB of positions: their SIGN, a
+  // comparison with it, the SELECT between INT32 tensors by that comparison,
+  // a RESHAPE, the GATHER of the rows it names of a constant table, then
+  // eight EXPs over the 128 KiB of rows. `composite` names a composite op at
+  // the graph's start, nullptr for a graph without one.
+  void AddPositionPreamble(litert::nvidia::quant_test::Graph& graph,
+                           const char* composite) {
+    constexpr int kSteps = 4096;
+    constexpr int kRows = 64;
+    constexpr int kWidth = 8;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    auto& positions = graph.Input("positions", i32, {1, kSteps});
+    auto& others = graph.Input("others", i32, {1, kSteps});
+    if (composite != nullptr) {
+      auto& x = graph.Input("x", f32, {1, kSteps});
+      auto& y = graph.Tensor("y", f32, {1, kSteps});
+      graph.Composite(composite, [](flexbuffers::Builder*) {}, {&x}, {&y});
+      graph.Output(y);
+    }
+    auto& signs = graph.Tensor("signs", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+    auto& not_positive =
+        graph.Tensor("not_positive", kLiteRtElementTypeBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&signs, &graph.Constant("one", {1})},
+             {&not_positive});
+    auto& picked = graph.Tensor("picked", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSelect, {&not_positive, &others, &positions},
+             {&picked});
+    auto& indices = graph.Tensor("indices", i32, {kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape, {&picked}, {&indices});
+    auto& table = graph.Zeros("table", f32, {kRows, kWidth},
+                              kRows * kWidth * sizeof(float));
+    auto* value = &graph.Tensor("rows", f32, {kSteps, kWidth});
+    auto& gather =
+        graph.Op(kLiteRtOpCodeTflGather, {&table, &indices}, {value});
+    tflite::GatherOptionsT gather_options;
+    gather_options.axis = 0;
+    gather_options.batch_dims = 0;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(gather_options));
+    litert::internal::SetTflOptions(gather, std::move(options));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_options;
+      exp_options.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_options));
+      value = &next;
+    }
+    graph.Output(*value);
   }
 
   // The ops a partition of `graph` selects under `policy` (nullptr: unset).
@@ -340,8 +428,41 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
             8);  // the EXPs, not the SIGN
 }
 
+// The position preamble of a graph with QSA composites runs in the engine:
+// the table lookup and the SELECT and SIGN of its integer arithmetic join the
+// ops around them in one island. In any other graph the same ops stay on the
+// CPU, as GATHER, SELECT and SIGN ops do for every other model.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
+  using litert::nvidia::quant_test::Graph;
+  for (const char* composite :
+       {"odml.qsa_indexer_update", "odml.sparse_sdpa_transposed"}) {
+    Graph graph;
+    AddPositionPreamble(graph, composite);
+    // SIGN, NOT_EQUAL, SELECT, RESHAPE, GATHER and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 13) << composite;
+    // Not under the named lists, nor when told to leave it on the CPU: the
+    // EXPs alone, the comparison and the RESHAPE being islands of one op.
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8) << composite;
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0) << composite;
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE", "0", 1),
+              0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8) << composite;
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE"), 0);
+  }
+  // Graphs without a QSA composite: none at all, and another model's, which
+  // the plugin takes but which is an island of one op before the SIGN.
+  for (const char* composite :
+       {static_cast<const char*>(nullptr), "odml.rms_norm"}) {
+    Graph graph;
+    AddPositionPreamble(graph, composite);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
+        << (composite != nullptr ? composite : "no composite");
+  }
+}
+
 TEST_F(CompilerAotTest, NonAotStillSharesOneWeightStoreAcrossEngines) {
-  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR"), 0);
+  ScopedTestEnv aot_cache_dir("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
+  ScopedTestEnv shared_weights("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
   LiteRtModelT model;
   AddPartition(model);
   AddPartition(model);
@@ -462,6 +583,224 @@ TEST_F(CompilerAotTest, TheNormThroughCastsSwitchIsPartOfTheCacheKey) {
   ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_NORM_THROUGH_CASTS"), 0);
   EXPECT_FALSE(unset.empty());
   EXPECT_NE(unset, through);
+}
+
+TEST_F(CompilerAotTest, TheDecodeAttentionFastRowSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_DECODE_ATTENTION_FAST_ROW";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
+TEST_F(CompilerAotTest, TheInt8ValueCacheRowsSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS"), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS"), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
+TEST_F(CompilerAotTest,
+       TheQsaInt8TiledAndCacheWriteSwitchesArePartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  for (const char* name : {"LITERT_NVIDIA_QSA_INT8_TILED",
+                           "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE"}) {
+    SCOPED_TRACE(name);
+    ASSERT_EQ(unsetenv(name), 0);
+    const std::string unset = sdk_version();
+    ASSERT_EQ(setenv(name, "0", 1), 0);
+    const std::string disabled = sdk_version();
+    ASSERT_EQ(unsetenv(name), 0);
+    EXPECT_FALSE(unset.empty());
+    EXPECT_NE(unset, disabled);
+  }
+  // LITERT_NVIDIA_QSA_INT8_TILED supports 0 (off), 1 (single-pass FP16), and
+  // 2 / unset (high-precision split-weight); each explicit setting produces a
+  // distinct AOT cache key.
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_QSA_INT8_TILED"), 0);
+  const std::string tiled_unset = sdk_version();
+  ASSERT_EQ(setenv("LITERT_NVIDIA_QSA_INT8_TILED", "0", 1), 0);
+  const std::string tiled_off = sdk_version();
+  ASSERT_EQ(setenv("LITERT_NVIDIA_QSA_INT8_TILED", "1", 1), 0);
+  const std::string tiled_fast = sdk_version();
+  ASSERT_EQ(setenv("LITERT_NVIDIA_QSA_INT8_TILED", "2", 1), 0);
+  const std::string tiled_high_prec = sdk_version();
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_QSA_INT8_TILED"), 0);
+  const std::vector<std::string> tiled_keys = {tiled_unset, tiled_off,
+                                               tiled_fast, tiled_high_prec};
+  for (size_t i = 0; i < tiled_keys.size(); ++i) {
+    EXPECT_FALSE(tiled_keys[i].empty());
+    for (size_t j = i + 1; j < tiled_keys.size(); ++j) {
+      EXPECT_NE(tiled_keys[i], tiled_keys[j]) << i << " vs " << j;
+    }
+  }
+}
+
+TEST_F(CompilerAotTest, TheMoePrefillUniqueRowsSwitchIsPartOfTheCacheKey) {
+  // LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS=0 changes what the mixture-of-
+  // experts plugins of an engine serialize and the workspace they ask for:
+  // an engine compiled with it must not be found without it.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string rows_gathered_ahead = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, rows_gathered_ahead);
+}
+
+TEST_F(CompilerAotTest, TheFuseGatedDeltaBlockSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
+TEST_F(CompilerAotTest, TheInt8CudaGemmSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
+TEST_F(CompilerAotTest, TheFuseMoeLogitsRoutingSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
+TEST_F(CompilerAotTest, TheLocalKvFastWriteSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
 }
 
 TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {

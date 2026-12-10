@@ -109,6 +109,21 @@ function install_sdk {
   LITERT_PREBUILTS_URL="${prebuilts_url}" \
     ${PYTHON_BIN} -m pip install --pre --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly ${intel_dist_pkg?} --ignore-installed
 
+  local nvidia_dist_pkgs=(./dist/ai_edge_litert_sdk_nvidia*.tar.gz)
+  if [[ -e "${nvidia_dist_pkgs[0]}" ]]; then
+    LITERT_PREBUILTS_URL="${prebuilts_url}" \
+      "${PYTHON_BIN}" -m pip install "${nvidia_dist_pkgs[0]}" --ignore-installed
+  fi
+
+  # The Apple Core AI SDK needs Python 3.11+. --no-deps skips downloading its
+  # `coreai-core` requirement: these tests do not compile for Core AI.
+  local apple_coreai_dist_pkgs=(./dist/ai_edge_litert_sdk_apple_coreai*.tar.gz)
+  if [[ -e "${apple_coreai_dist_pkgs[0]}" ]] && \
+      "${PYTHON_BIN}" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    LITERT_PREBUILTS_URL="${prebuilts_url}" \
+      "${PYTHON_BIN}" -m pip install --no-deps "${apple_coreai_dist_pkgs[0]}" --ignore-installed
+  fi
+
   echo
 }
 
@@ -143,6 +158,16 @@ function uninstall_pip {
 
   yes | ${PYTHON_BIN} -m pip uninstall ${intel_pip_pkg}
 
+  local nvidia_pip_pkg="ai_edge_litert_sdk_nvidia"
+  if "${PYTHON_BIN}" -m pip show "${nvidia_pip_pkg}" &>/dev/null; then
+    yes | "${PYTHON_BIN}" -m pip uninstall "${nvidia_pip_pkg}"
+  fi
+
+  local apple_coreai_pip_pkg="ai_edge_litert_sdk_apple_coreai"
+  if "${PYTHON_BIN}" -m pip show "${apple_coreai_pip_pkg}" &>/dev/null; then
+    yes | "${PYTHON_BIN}" -m pip uninstall "${apple_coreai_pip_pkg}"
+  fi
+
   echo
 }
 
@@ -155,6 +180,25 @@ function test_import {
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_mediatek"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_google_tensor"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_intel"
+  # The Apple CoreAI AOT backend (opt-in) imports without Apple's coreai-core,
+  # which it loads only to compile; compiling without it says how to install it.
+  ${PYTHON_BIN} -c "
+from ai_edge_litert.aot.core import aot_types
+from ai_edge_litert.aot.vendors.apple_coreai import apple_coreai_backend
+from ai_edge_litert.vendors.apple_coreai.tools import aimodel_device_compiler
+from ai_edge_litert.vendors.apple_coreai.tools import lcai_writer
+print('Apple CoreAI backend ID:', apple_coreai_backend.AppleCoreAiBackend.id())
+try:
+  import coreai
+except ImportError:
+  model = aot_types.Model.create_from_bytes(b'')
+  try:
+    apple_coreai_backend.apple_coreai_python_plugin(model, model, 'APPLE_SILICON')
+  except ModuleNotFoundError as e:
+    assert 'npu-apple-coreai' in str(e), e
+  else:
+    raise AssertionError('Expected the coreai-core install hint')
+"
 
   # Intel OpenVINO backend imports (no Intel OpenVINO support on macOS or
   # Linux aarch64).
@@ -166,6 +210,64 @@ from ai_edge_litert.aot.vendors.intel_openvino import intel_openvino_backend
 d = intel_openvino_backend.get_dispatch_dir()
 assert d and os.path.isdir(d), f'Dispatch dir not found: {d}'
 print('Dispatch dir:', d)
+"
+  fi
+
+  if "${PYTHON_BIN}" -m pip show ai_edge_litert_sdk_nvidia &>/dev/null; then
+    "${PYTHON_BIN}" -c "import ai_edge_litert_sdk_nvidia"
+
+    # On Linux x86_64, verify the fetched NVIDIA libraries, NVIDIA's PyPI
+    # runtime packages, and that both libraries load cleanly with their LiteRT
+    # entrypoints exported (no GPU required).
+    if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+      "${PYTHON_BIN}" -c "
+import ctypes
+import ai_edge_litert_sdk_nvidia as nv
+dispatch_dir = nv.get_dispatch_lib_dir()
+compiler_dir = nv.get_compiler_plugin_lib_dir()
+assert dispatch_dir and dispatch_dir.is_dir(), f'Missing dispatch dir: {dispatch_dir}'
+assert compiler_dir and compiler_dir.is_dir(), f'Missing compiler dir: {compiler_dir}'
+dispatch_lib = dispatch_dir / 'libLiteRtDispatch_Nvidia.so'
+compiler_lib = compiler_dir / 'libLiteRtCompilerPlugin_Nvidia.so'
+assert dispatch_lib.is_file(), f'Missing {dispatch_lib}'
+assert compiler_lib.is_file(), f'Missing {compiler_lib}'
+runtime_dirs = nv.get_runtime_lib_dirs()
+runtime_files = {
+    p.name: p for d in runtime_dirs for p in d.iterdir() if p.is_file()
+}
+for dep in ('libcudart.so.12', 'libtensorrt_rtx.so.1'):
+  assert dep in runtime_files, f'Missing {dep} in runtime dirs {runtime_dirs}'
+  ctypes.CDLL(str(runtime_files[dep]), mode=ctypes.RTLD_GLOBAL)
+dispatch_cdll = ctypes.CDLL(str(dispatch_lib))
+compiler_cdll = ctypes.CDLL(str(compiler_lib))
+assert hasattr(dispatch_cdll, 'LiteRtDispatchQueryInterface'), 'Missing LiteRtDispatchQueryInterface'
+assert hasattr(compiler_cdll, 'LiteRtCompilerPluginQueryInterface'), 'Missing LiteRtCompilerPluginQueryInterface'
+print('NVIDIA SDK OK:', dispatch_lib, compiler_lib, runtime_dirs)
+"
+    fi
+  fi
+
+  if "${PYTHON_BIN}" -m pip show ai_edge_litert_sdk_apple_coreai &>/dev/null; then
+    # On macOS arm64 the SDK holds the dispatch library (which needs macOS 27+
+    # to load); elsewhere it holds none.
+    "${PYTHON_BIN}" -c "
+from importlib import metadata
+import os
+import platform
+import sys
+from ai_edge_litert import environment
+import ai_edge_litert_sdk_apple_coreai as sdk
+requires = metadata.requires('ai-edge-litert-sdk-apple-coreai') or []
+assert any(r.startswith('coreai-core==') for r in requires), requires
+d = sdk.get_dispatch_lib_dir()
+if sys.platform == 'darwin' and platform.machine() == 'arm64':
+  lib = d / 'libLiteRtDispatch_AppleCoreAI.dylib' if d else None
+  assert lib and lib.is_file(), f'Missing dispatch library in {d}'
+  found = environment._autodiscover_dispatch_library_path()  # pylint: disable=protected-access
+  assert found and os.path.samefile(found, d), f'LiteRT finds {found!r}, not {d}'
+else:
+  assert d is None, f'Unexpected dispatch dir {d}'
+print('Apple Core AI SDK OK:', d)
 "
   fi
 

@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 
+#include <any>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -40,6 +41,7 @@
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
@@ -49,7 +51,9 @@
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 #include "ml_drift_delegate/delegate/composite/short_conv_step_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
+#include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/symmetric_quantized_fully_connected.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
 
 namespace litert::ml_drift::ir {
 
@@ -125,6 +129,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
     const ::ml_drift::ir::IrOp& op,
     ::ml_drift::GpuModelBuilder* model_builder) {
+  if (const auto* custom_op =
+          std::any_cast<RegisteredMlDriftCustomOp>(&op.attr)) {
+    return BuildRegisteredMlDriftCustomOp(*custom_op, inputs, outputs,
+                                      model_builder);
+  }
   if (op.name == "add_values_to_cache") {
     ::ml_drift::OperationDef cache_op_def = op_def;
     std::vector<const ::ml_drift::ir::IrTensor*> cache_inputs =
@@ -210,6 +219,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     return CreateQkvNormRopeFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "short_conv_step") {
     return CreateShortConvStepFromIrOp(inputs, outputs, op, model_builder);
+  } else if (op.name == "l2_clip") {
+    return CreateL2ClipFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qsa_indexer_update") {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
                           ? kQsaIndexerStartPosGpuInput
@@ -219,8 +230,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     return CreateQsaIndexerUpdateFromIrOp(qsa_inputs, outputs, op,
                                           model_builder);
   } else if (op.name == "sparse_sdpa_transposed") {
+    const int param_index = inputs.size() > kSparseSdpaParamsGpuInput
+                                ? kSparseSdpaParamsGpuInput
+                                : -1;
     std::vector<const ::ml_drift::ir::IrTensor*> sdpa_inputs =
-        ResolveInputsWithBufferParam(/*param_index=*/-1, inputs, model_builder);
+        ResolveInputsWithBufferParam(param_index, inputs, model_builder);
     return CreateSparseSdpaTransposedFromIrOp(sdpa_inputs, outputs, op,
                                               model_builder);
   } else if (op.name ==
